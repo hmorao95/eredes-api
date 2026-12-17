@@ -577,3 +577,29 @@ def test_records_group_by(client):
     sent = params(1)
     assert sent["group_by"] == ["concelho"]
     assert "order_by" not in sent
+
+
+@responses.activate
+def test_records_aggregate_is_one_page(client):
+    """An aggregate's one row is complete, whatever total_count says."""
+    add_meta(NATIONAL)
+    add_records(
+        NATIONAL, [{"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}], total=300_000
+    )
+    frame = client.records(NATIONAL, select="count(*) as n, min(datahora) as first")
+    assert frame.to_dict("records") == [
+        {"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}
+    ]
+    # No export and no max_records refusal: the first page was complete.
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_records_full_first_page_still_exports(client):
+    """A full first page with more records left still goes to the export."""
+    rows = national_rows(101)
+    add_meta(NATIONAL)
+    add_records(NATIONAL, rows[:100], total=101)
+    add_export(NATIONAL, rows)
+    assert len(client.records(NATIONAL)) == 101
+    assert len(responses.calls) == 3

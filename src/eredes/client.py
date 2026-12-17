@@ -585,6 +585,11 @@ class EREDESClient(BaseClient):
             data, types=types, source=_SOURCE, error=EREDESError
         )
         wanted = total if limit is None else min(limit, total)
+        # A page shorter than asked for holds every row there is: an
+        # aggregate without group_by (``select="count(*) as n"``) returns one
+        # row while total_count still counts the records it summarised.
+        if len(frame) < page:
+            wanted = len(frame)
         if wanted > len(frame):
             if limit is None and max_records is not None and wanted > max_records:
                 msg = (

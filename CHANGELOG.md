@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `records` no longer treats an aggregate without `group_by` (such as
+  `select="count(*) as n"`) as larger than it is. The portal returns one row
+  but reports the number of records summarised as its total, so the client
+  sent a needless export request and, past `max_records` records, refused the
+  query. A first page shorter than requested is now taken as complete.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
