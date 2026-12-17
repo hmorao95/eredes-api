@@ -175,6 +175,12 @@ Checked live on 17 December 2026 with about 40 small requests.
   fields; datetimes are stored and sent in UTC (`+00:00`).
 - With `group_by`, a grouped `date` field comes back as a datetime with an
   offset (`2026-07-01T00:00:00+00:00`).
+- An aggregate in `select` without `group_by` (`select=count(*) as n`) is
+  **not** collapsed: the summary row is repeated once per matching record (up
+  to the limit, and in exports for all of them), and `total_count` is the
+  number of records. `records` spots such a select (`_AGGREGATE`) and asks for
+  one row. `group_by` needs a field or function (`year(data)`); a constant
+  (`"all"`, `1`) is a syntax error.
 
 ### The datasets behind the shortcuts (fields, 17 December 2026)
 

@@ -577,3 +577,30 @@ def test_records_group_by(client):
     sent = params(1)
     assert sent["group_by"] == ["concelho"]
     assert "order_by" not in sent
+
+
+@responses.activate
+def test_records_aggregate_without_group_by(client):
+    """An aggregate without group_by asks for, and returns, one row."""
+    summary = {"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}
+    add_meta(NATIONAL)
+    # The portal repeats the aggregate once per record, up to the limit.
+    add_records(NATIONAL, [summary], total=300_000)
+    frame = client.records(NATIONAL, select="COUNT(*) as n, min(datahora) as first")
+    assert frame.to_dict("records") == [summary]
+    assert params(1)["limit"] == ["1"]
+    # No export and no max_records refusal.
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_records_plain_select_still_exports(client):
+    """A select without aggregates pages and exports as usual."""
+    rows = national_rows(101)
+    add_meta(NATIONAL)
+    add_records(NATIONAL, rows[:100], total=101)
+    add_export(NATIONAL, rows)
+    frame = client.records(NATIONAL, select="datahora, total")
+    assert len(frame) == 101
+    assert params(1)["limit"] == ["100"]
+    assert len(responses.calls) == 3

@@ -99,6 +99,12 @@ _EMPTY_DTYPES = {
     "boolean": "boolean",
 }
 
+# An ODSQL aggregate function call, as in ``count(*)`` or ``sum(total)``.
+_AGGREGATE = re.compile(
+    r"\b(?:count|sum|avg|min|max|median|percentile|envelope|bbox)\s*\(",
+    re.IGNORECASE,
+)
+
 # A day without a time: an end bound on it keeps the whole day.
 _DAY = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
 
@@ -542,7 +548,8 @@ class EREDESClient(BaseClient):
                 ``concelho, sum(energia_ativa_kwh) as kwh``); every field by
                 default.
             group_by: An ODSQL ``group_by`` clause (``concelho``), for the
-                aggregates in ``select``; one row per group.
+                aggregates in ``select``; one row per group. Aggregates
+                without it summarise every matching record in one row.
             order_by: An ODSQL ``order_by`` clause; the date field, oldest
                 first, by default.
             limit: The most records to return; all by default.
@@ -580,11 +587,18 @@ class EREDESClient(BaseClient):
         types = info.types
         url = ods.records_url(self.base_url, info.dataset_id)
         page = ods.MAX_LIMIT if limit is None else min(limit, ods.MAX_LIMIT)
+        # An aggregate without group_by comes back repeated once per matching
+        # record, so one row is the whole answer.
+        summary = group_by is None and bool(select and _AGGREGATE.search(select))
+        if summary:
+            page = min(page, 1)
         data = self._get(url, ods.records_params(query, limit=page), info.dataset_id)
         total, frame = ods.parse_records(
             data, types=types, source=_SOURCE, error=EREDESError
         )
-        wanted = total if limit is None else min(limit, total)
+        wanted = (
+            len(frame) if summary else total if limit is None else min(limit, total)
+        )
         if wanted > len(frame):
             if limit is None and max_records is not None and wanted > max_records:
                 msg = (

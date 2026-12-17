@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `records` returns one row for an aggregate without `group_by` (such as
+  `select="min(data) as first, count(*) as n"`). The portal repeats such a
+  summary once per matching record, so the client exported every copy and,
+  past `max_records` records, refused the query. It now asks for one row.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

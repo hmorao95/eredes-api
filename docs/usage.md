@@ -77,7 +77,8 @@ level). `client.fields(dataset)` gives each field's English label and type.
 - `double` fields are floats, `int` fields `Int64`; text stays text, so codes
   keep their leading zeros.
 - With `select` or `group_by`, the columns are the ones the portal sends
-  back.
+  back. Aggregates without `group_by` (`select="min(data) as first, count(*)
+  as n"`) give one row summarising every matching record.
 - `as_polars=True` returns a polars frame (needs the `polars` extra).
 
 ### Requests per call
