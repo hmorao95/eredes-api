@@ -580,26 +580,27 @@ def test_records_group_by(client):
 
 
 @responses.activate
-def test_records_aggregate_is_one_page(client):
-    """An aggregate's one row is complete, whatever total_count says."""
+def test_records_aggregate_without_group_by(client):
+    """An aggregate without group_by asks for, and returns, one row."""
+    summary = {"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}
     add_meta(NATIONAL)
-    add_records(
-        NATIONAL, [{"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}], total=300_000
-    )
-    frame = client.records(NATIONAL, select="count(*) as n, min(datahora) as first")
-    assert frame.to_dict("records") == [
-        {"n": 300_000, "first": "2023-01-01T00:00:00+00:00"}
-    ]
-    # No export and no max_records refusal: the first page was complete.
+    # The portal repeats the aggregate once per record, up to the limit.
+    add_records(NATIONAL, [summary], total=300_000)
+    frame = client.records(NATIONAL, select="COUNT(*) as n, min(datahora) as first")
+    assert frame.to_dict("records") == [summary]
+    assert params(1)["limit"] == ["1"]
+    # No export and no max_records refusal.
     assert len(responses.calls) == 2
 
 
 @responses.activate
-def test_records_full_first_page_still_exports(client):
-    """A full first page with more records left still goes to the export."""
+def test_records_plain_select_still_exports(client):
+    """A select without aggregates pages and exports as usual."""
     rows = national_rows(101)
     add_meta(NATIONAL)
     add_records(NATIONAL, rows[:100], total=101)
     add_export(NATIONAL, rows)
-    assert len(client.records(NATIONAL)) == 101
+    frame = client.records(NATIONAL, select="datahora, total")
+    assert len(frame) == 101
+    assert params(1)["limit"] == ["100"]
     assert len(responses.calls) == 3
