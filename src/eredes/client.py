@@ -1,0 +1,783 @@
+"""The HTTP and data layer: :class:`EREDESClient`.
+
+E-REDES, the operator of mainland Portugal's electricity distribution grid,
+publishes its open data on an Opendatasoft portal
+(``https://e-redes.opendatasoft.com``). Every dataset is read through the
+portal's Explore API v2.1: the catalog, a dataset's description, its records
+endpoint (pages of at most 100 records, no further than the 10,000th) and its
+exports endpoint (all matching records in one answer). wrapkit's
+:mod:`wrapkit.opendatasoft` builds the URLs and the parameters, quotes the
+values put into ODSQL clauses and reads the answers.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Unpack, overload, override
+
+import pandas as pd
+from wrapkit import opendatasoft as ods
+from wrapkit.client import BaseClient
+from wrapkit.frames import as_polars as to_polars
+from wrapkit.frames import period_end, period_start
+from wrapkit.http import RateLimit, RetryPolicy
+from wrapkit.incremental import read_existing
+from wrapkit.io import write_frame
+from wrapkit.log import package_logger
+
+from eredes.datasets import resolve
+from eredes.exceptions import (
+    BlockedError,
+    DatasetNotFoundError,
+    EREDESError,
+    EREDESHTTPError,
+    QuotaExceededError,
+)
+from eredes.models import DatasetInfo, plain_text
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    import polars as pl
+    import requests
+    from wrapkit.client import ClientOptions
+
+__all__ = [
+    "DEFAULT_LOOKBACK_DAYS",
+    "DEFAULT_MAX_RECORDS",
+    "PORTAL",
+    "RATE_LIMIT",
+    "EREDESClient",
+]
+
+#: The portal's address.
+PORTAL = "https://e-redes.opendatasoft.com"
+
+#: The request limit the client keeps to. The portal's ``X-RateLimit-Limit``
+#: header gives an anonymous caller 5000 API calls a day (reset at midnight
+#: UTC); it publishes no per-second limit, so one request a second is chosen.
+RATE_LIMIT = RateLimit(
+    requests_per_second=1.0,
+    per_day=5000,
+    source="X-RateLimit-Limit header (5000 a day); one a second chosen",
+)
+
+#: The most records :meth:`EREDESClient.records` fetches unless told
+#: otherwise. The largest datasets hold over four million records, which one
+#: export would send as several hundred megabytes of JSON.
+DEFAULT_MAX_RECORDS = 250_000
+
+#: Days before the last stored date that :meth:`EREDESClient.update_csv`
+#: fetches again, to pick up revisions (billed consumption is revised when
+#: bills are corrected).
+DEFAULT_LOOKBACK_DAYS = 31
+
+# Names the portal in error messages.
+_SOURCE = "the E-REDES portal"
+
+# The catalog's columns kept by ``datasets``, in order.
+_CATALOG_COLUMNS = (
+    "dataset_id",
+    "title",
+    "records_count",
+    "modified",
+    "license",
+    "publisher",
+    "theme",
+    "keyword",
+    "description",
+)
+
+# The pandas dtype of an empty column of each field type.
+_EMPTY_DTYPES = {
+    "double": "float64",
+    "int": "Int64",
+    "date": "datetime64[ns]",
+    "datetime": "datetime64[ns, UTC]",
+    "boolean": "boolean",
+}
+
+# A day without a time: an end bound on it keeps the whole day.
+_DAY = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
+
+
+def _whole_number(value: object, name: str) -> int:
+    """Check an argument that takes a whole number of zero or more.
+
+    Args:
+        value: The argument.
+        name: Its name, for the message.
+
+    Returns:
+        The number.
+
+    Raises:
+        ValueError: If it is not a whole number of zero or more.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    msg = f"{name} must be a whole number of zero or more, got {value!r}."
+    raise ValueError(msg)
+
+
+def _start_bound(value: dt.date | str) -> dt.date:
+    """Read the ``start`` bound: the first day, period or instant kept.
+
+    Args:
+        value: A ``date``, a ``datetime``, or text: a day (``2024-06-15``),
+            an instant (``2024-06-15T12:00``) or a period (``2024``,
+            ``2024-Q2``, ``2024-06``).
+
+    Returns:
+        A ``date`` for a bound at midnight without a time zone, else a
+        ``datetime``.
+
+    Raises:
+        ValueError: If the text is not a day, instant or period.
+    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_start
+    if not isinstance(value, str):
+        return value
+    return _plain(period_start(value))
+
+
+def _end_bound(value: dt.date | str) -> dt.date:
+    """Read the ``end`` bound and return the first day or instant left out.
+
+    A day or a period is kept whole: ``2024-06-30`` and ``2024-06`` both end
+    before 2024-07-01. A date and time is the first instant left out.
+
+    Args:
+        value: A ``date``, a ``datetime``, or text (see :func:`_start_bound`).
+
+    Returns:
+        The exclusive bound, as a ``date`` at midnight or a ``datetime``.
+
+    Raises:
+        ValueError: If the text is not a day, instant or period.
+    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_end
+    if isinstance(value, dt.datetime):
+        return value
+    if isinstance(value, dt.date):
+        return value + dt.timedelta(days=1)
+    if _DAY.match(value):
+        return dt.date.fromisoformat(value.strip()) + dt.timedelta(days=1)
+    return _plain(period_end(value))
+
+
+def _plain(stamp: pd.Timestamp) -> dt.date:
+    """Turn a timestamp into a ``date`` when it is a midnight without a zone.
+
+    Args:
+        stamp: The timestamp.
+
+    Returns:
+        A ``date`` for a naive midnight, else the timestamp itself.
+    """
+    if stamp.tzinfo is None and stamp == stamp.normalize():
+        return stamp.date()
+    return stamp
+
+
+def _condition(name: str, kind: str, values: object) -> str:
+    r"""Return the ``where`` condition that keeps some values of a field.
+
+    Args:
+        name: The field's name.
+        kind: The field's type; values of a text field are sent as text, so
+            the code ``1`` matches ``"1"`` and not the number.
+        values: One value, or a list or tuple of them.
+
+    Returns:
+        ``\`field\` = value``, or ``\`field\` IN (value, ...)``.
+
+    Raises:
+        ValueError: If the list is empty.
+    """
+    items = list(values) if isinstance(values, (list, tuple, set)) else [values]
+    if not items:
+        msg = f"The filter on {name!r} has no values."
+        raise ValueError(msg)
+    if kind == "text":
+        items = [v if v is None else str(v) for v in items]
+    literals = [ods.literal(v) for v in items]
+    if len(literals) == 1:
+        return f"{ods.field(name)} = {literals[0]}"
+    return f"{ods.field(name)} IN ({', '.join(literals)})"
+
+
+class EREDESClient(BaseClient):
+    """Client for the E-REDES open data portal (Opendatasoft Explore API v2.1).
+
+    Every method that takes a dataset accepts its id
+    (``consumo-total-nacional``) or one of the short names in
+    :data:`eredes.SHORTCUTS` (``national-consumption``).
+
+    The client keeps to :data:`RATE_LIMIT`: one request a second, and at most
+    5000 in any 24 hours (wrapkit raises ``QuotaExhausted`` rather than send
+    more). Answers can be cached on disk (off by default) for six hours.
+
+    Example:
+        >>> from eredes import EREDESClient
+        >>> with EREDESClient() as client:  # doctest: +SKIP
+        ...     frame = client.records(
+        ...         "national-consumption", start="2026-12-01", end="2026-12-07"
+        ...     )
+    """
+
+    distribution: ClassVar[str] = "eredes-api"
+    project_url: ClassVar[str] = "https://github.com/hmorao95/eredes-api"
+    default_base_url: ClassVar[str] = ods.api_root(PORTAL)
+    # Exports of a few hundred thousand records take a while to arrive.
+    default_timeout: ClassVar[float] = 120.0
+    rate_limit: ClassVar[RateLimit | None] = RATE_LIMIT
+    # 429 means the daily quota is spent until midnight UTC: no retry helps.
+    retry_policy: ClassVar[RetryPolicy] = RetryPolicy(
+        statuses=frozenset({500, 502, 503, 504}),
+        retry_after_statuses=frozenset({503}),
+    )
+    logger = package_logger("eredes")
+    error_class: ClassVar[type[Exception]] = EREDESError
+    default_cache_ttl: ClassVar[float] = 6 * 3600.0
+    force_user_agent: ClassVar[bool] = True
+
+    def __init__(self, **options: Unpack[ClientOptions]) -> None:
+        """Set the client up; performs no network access.
+
+        Args:
+            **options: Keyword-only options of wrapkit's ``BaseClient``:
+                ``timeout`` (seconds, default 120), ``session`` (a
+                ``requests.Session`` to send through), ``requests_per_second``
+                (at most 1), ``max_retries``, ``cache_dir`` (a folder, or
+                wrapkit's ``DEFAULT_CACHE_DIR`` for ``~/.cache/eredes``;
+                ``None``, the default, turns the cache off) and
+                ``cache_ttl`` (seconds, default six hours).
+        """
+        super().__init__(**options)
+        # Dataset descriptions already read, by id: each method needs the
+        # fields' types, and they do not change within a session.
+        self._infos: dict[str, DatasetInfo] = {}
+
+    # ------------------------------------------------------------------ #
+    # HTTP
+    # ------------------------------------------------------------------ #
+    @override
+    def _check(self, resp: requests.Response, label: str) -> None:
+        """Map a web page or an error status to the package's errors.
+
+        Args:
+            resp: The answer.
+            label: The request's name, for messages.
+
+        Raises:
+            BlockedError: For a web page (the API always answers JSON).
+            QuotaExceededError: For HTTP 429.
+            EREDESHTTPError: For any other status of 400 or more.
+        """  # ruff: ignore[extraneous-docstring-exception] - raised through the `error` variable
+        if "html" in resp.headers.get("Content-Type", "").lower():
+            msg = (
+                f"{_SOURCE} answered {label} with a web page (HTTP "
+                f"{resp.status_code}), not data: a block, a challenge or "
+                "maintenance."
+            )
+            raise BlockedError(msg)
+        if resp.status_code < 400:  # ruff: ignore[magic-value-comparison] - the first error status
+            return
+        try:
+            body: object = resp.json()
+        except ValueError:
+            body = resp.text[:200]
+        try:
+            ods.raise_for_error(body, source=_SOURCE)
+            detail = str(body)[:200]
+        except ods.OpendatasoftError as exc:
+            detail = str(exc).split(": ", 1)[-1]
+        url = resp.url.split("?", 1)[0]
+        error = QuotaExceededError if resp.status_code == 429 else EREDESHTTPError  # ruff: ignore[magic-value-comparison] - Too Many Requests
+        raise error(resp.status_code, url, detail)
+
+    def _get(self, url: str, params: Sequence[tuple[str, str]], label: str) -> Any:
+        """Send a GET through the throttle, the retries and the cache.
+
+        Args:
+            url: The full URL.
+            params: The query parameters.
+            label: The request's name, for logs and messages.
+
+        Returns:
+            The decoded JSON.
+        """
+        resp = self._send("GET", url, params=list(params), label=label, cache=True)
+        return self._decode_json(resp, label)
+
+    # ------------------------------------------------------------------ #
+    # Catalog and descriptions
+    # ------------------------------------------------------------------ #
+    def datasets(self, search: str | None = None) -> pd.DataFrame:
+        """List the portal's datasets.
+
+        Args:
+            search: Words to look for in the datasets' metadata (the portal's
+                full-text search); ``None`` lists every dataset.
+
+        Returns:
+            One row per dataset: ``dataset_id``, ``title``, ``records_count``,
+            ``modified`` (UTC), ``license``, ``publisher``, ``theme`` and
+            ``keyword`` (joined by ``"; "``) and ``description`` (plain
+            text), ordered by id.
+        """
+        words = (search or "").strip()
+        query = ods.Query(
+            where=ods.literal(words) if words else None, order_by="dataset_id"
+        )
+        url = ods.catalog_url(self.base_url)
+        data = self._get(url, ods.records_params(query, limit=ods.MAX_LIMIT), "catalog")
+        total, frame = ods.parse_catalog(data, source=_SOURCE, error=EREDESError)
+        frames = [frame]
+        for page in ods.pages(total)[1:]:
+            params = ods.records_params(query, limit=page.limit, offset=page.offset)
+            data = self._get(url, params, f"catalog from {page.offset}")
+            frames.append(ods.parse_catalog(data, source=_SOURCE, error=EREDESError)[1])
+        catalog = pd.concat(frames, ignore_index=True)
+        for name in _CATALOG_COLUMNS:
+            if name not in catalog.columns:
+                catalog[name] = pd.Series([None] * len(catalog), dtype=object)
+        catalog = catalog.loc[:, list(_CATALOG_COLUMNS)].copy()
+        for name in ("theme", "keyword"):
+            catalog[name] = catalog[name].map(_joined)
+        catalog["description"] = catalog["description"].map(plain_text)
+        return catalog.reset_index(drop=True)
+
+    def dataset(self, dataset: str) -> DatasetInfo:
+        """Describe a dataset: its metadata and fields.
+
+        Args:
+            dataset: A dataset id or short name.
+
+        Returns:
+            The description.
+
+        Raises:
+            DatasetNotFoundError: If the portal has no such dataset.
+            EREDESHTTPError: If the portal answers with another error.
+        """
+        dataset_id = resolve(dataset)
+        if dataset_id not in self._infos:
+            url = ods.dataset_url(self.base_url, dataset_id)
+            try:
+                data = self._get(url, [], dataset_id)
+            except EREDESHTTPError as exc:
+                if exc.status_code == 404:  # ruff: ignore[magic-value-comparison] - Not Found
+                    raise DatasetNotFoundError(dataset_id) from exc
+                raise
+            ods.field_types(data, source=_SOURCE, error=EREDESError)
+            self._infos[dataset_id] = DatasetInfo.from_json(data)
+        return self._infos[dataset_id]
+
+    def fields(self, dataset: str) -> pd.DataFrame:
+        """List a dataset's fields.
+
+        Args:
+            dataset: A dataset id or short name.
+
+        Returns:
+            One row per field: ``name``, ``label``, ``type``, ``precision``
+            (of a date or datetime) and ``description``.
+        """
+        info = self.dataset(dataset)
+        return pd.DataFrame(
+            [
+                {
+                    "name": f.name,
+                    "label": f.label,
+                    "type": f.type,
+                    "precision": f.precision,
+                    "description": f.description,
+                }
+                for f in info.fields
+            ],
+            columns=["name", "label", "type", "precision", "description"],
+        )
+
+    # ------------------------------------------------------------------ #
+    # Records
+    # ------------------------------------------------------------------ #
+    def query(  # ruff: ignore[too-many-parameters] - keyword-only query options
+        self,
+        dataset: str,
+        filters: Mapping[str, object] | None = None,
+        *,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        where: str | None = None,
+        select: str | None = None,
+        group_by: str | None = None,
+        order_by: str | None = None,
+    ) -> ods.Query:
+        """Build the query :meth:`records` sends, without sending it.
+
+        Args:
+            dataset: A dataset id or short name.
+            filters: See :meth:`records`.
+            start: See :meth:`records`.
+            end: See :meth:`records`.
+            where: See :meth:`records`.
+            select: See :meth:`records`.
+            group_by: See :meth:`records`.
+            order_by: See :meth:`records`.
+
+        Returns:
+            The query: one ``where`` clause per filter, one for the dates and
+            the caller's own, ordered by the date field unless ``order_by``
+            says otherwise (or ``group_by`` is given: then by the portal's
+            choice).
+
+        Raises:
+            ValueError: If a filter names a field the dataset lacks or has no
+                values, a bound cannot be read, or ``start`` or ``end`` is
+                given for a dataset without a date field.
+        """
+        info = self.dataset(dataset)
+        clauses = [
+            _condition(name, info.field(name).type, values)
+            for name, values in (filters or {}).items()
+        ]
+        time_field = info.time_field
+        if start is not None or end is not None:
+            if time_field is None:
+                msg = (
+                    f"Dataset {info.dataset_id} has no date field, so start and "
+                    "end do not apply."
+                )
+                raise ValueError(msg)
+            clauses.append(
+                ods.date_range(
+                    time_field.name,
+                    None if start is None else _start_bound(start),
+                    None if end is None else _end_bound(end),
+                )
+            )
+        if where and where.strip():
+            clauses.append(f"({where.strip()})")
+        if order_by is None and group_by is None and time_field is not None:
+            order_by = ods.field(time_field.name)
+        return ods.Query(
+            select=select, where=clauses or None, group_by=group_by, order_by=order_by
+        )
+
+    @overload
+    def records(
+        self,
+        dataset: str,
+        filters: Mapping[str, object] | None = ...,
+        *,
+        start: dt.date | str | None = ...,
+        end: dt.date | str | None = ...,
+        where: str | None = ...,
+        select: str | None = ...,
+        group_by: str | None = ...,
+        order_by: str | None = ...,
+        limit: int | None = ...,
+        max_records: int | None = ...,
+        as_polars: Literal[False] = ...,
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def records(
+        self,
+        dataset: str,
+        filters: Mapping[str, object] | None = ...,
+        *,
+        start: dt.date | str | None = ...,
+        end: dt.date | str | None = ...,
+        where: str | None = ...,
+        select: str | None = ...,
+        group_by: str | None = ...,
+        order_by: str | None = ...,
+        limit: int | None = ...,
+        max_records: int | None = ...,
+        as_polars: Literal[True],
+    ) -> pl.DataFrame: ...
+
+    def records(  # ruff: ignore[too-many-parameters] - keyword-only query options
+        self,
+        dataset: str,
+        filters: Mapping[str, object] | None = None,
+        *,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        where: str | None = None,
+        select: str | None = None,
+        group_by: str | None = None,
+        order_by: str | None = None,
+        limit: int | None = None,
+        max_records: int | None = DEFAULT_MAX_RECORDS,
+        as_polars: bool = False,
+    ) -> pd.DataFrame | pl.DataFrame:
+        """Fetch a dataset's records, whole or filtered, as a typed frame.
+
+        Up to 100 matching records come in one request to the records
+        endpoint; more come in a second request, to the exports endpoint,
+        which sends them all at once.
+
+        Args:
+            dataset: A dataset id or short name.
+            filters: Field name to the value, or list of values, to keep:
+                ``{"concelho": ["Lisboa", "Porto"], "nivel_de_tensao":
+                "Baixa Tensão"}``. Values are compared exactly (case and
+                accents count); see the values with ``group_by`` or a small
+                ``limit``.
+            start: The first day, period or instant kept, on the dataset's
+                date field: ``2024``, ``2024-Q2``, ``2024-06``,
+                ``2024-06-15``, ``2024-06-15T12:00``, or a ``date`` or
+                ``datetime``.
+            end: The last day or period kept (``2024-06`` keeps all of June);
+                a date and time is the first instant left out. Dates without a
+                time zone are read in UTC, as the portal stores them.
+            where: An ODSQL condition of your own, added with AND (for
+                example ``total > 1500000``). It is sent as written: never
+                build it from untrusted text.
+            select: An ODSQL ``select`` clause (``datahora, total``, or
+                ``concelho, sum(energia_ativa_kwh) as kwh``); every field by
+                default.
+            group_by: An ODSQL ``group_by`` clause (``concelho``), for the
+                aggregates in ``select``; one row per group.
+            order_by: An ODSQL ``order_by`` clause; the date field, oldest
+                first, by default.
+            limit: The most records to return; all by default.
+            max_records: Refuse (``ValueError``) a request that matches more
+                records than this and has no ``limit``, before downloading
+                them; ``None`` lifts the guard.
+            as_polars: Return a polars frame (needs the ``polars`` extra).
+
+        Returns:
+            One row per record, one column per field in the dataset's order.
+            ``date`` fields are naive timestamps, ``datetime`` fields UTC
+            timestamps, ``double`` fields floats and ``int`` fields
+            ``Int64``; text stays text (codes such as ``"01"`` keep their
+            zeros).
+
+        Raises:
+            ValueError: For a bad argument (see :meth:`query`), or more
+                matching records than ``max_records``.
+        """
+        query = self.query(
+            dataset,
+            filters,
+            start=start,
+            end=end,
+            where=where,
+            select=select,
+            group_by=group_by,
+            order_by=order_by,
+        )
+        info = self.dataset(dataset)
+        if limit is not None:
+            limit = _whole_number(limit, "limit")
+        if max_records is not None:
+            max_records = _whole_number(max_records, "max_records")
+        types = info.types
+        url = ods.records_url(self.base_url, info.dataset_id)
+        page = ods.MAX_LIMIT if limit is None else min(limit, ods.MAX_LIMIT)
+        data = self._get(url, ods.records_params(query, limit=page), info.dataset_id)
+        total, frame = ods.parse_records(
+            data, types=types, source=_SOURCE, error=EREDESError
+        )
+        wanted = total if limit is None else min(limit, total)
+        if wanted > len(frame):
+            if limit is None and max_records is not None and wanted > max_records:
+                msg = (
+                    f"{wanted} records of {info.dataset_id} match; that is more "
+                    f"than max_records={max_records}. Narrow the request (filters, "
+                    "start, end), set a limit, or raise max_records (None lifts "
+                    "the guard)."
+                )
+                raise ValueError(msg)
+            self.logger.info("Exporting %d records of %s", wanted, info.dataset_id)
+            data = self._get(
+                ods.export_url(self.base_url, info.dataset_id, "json"),
+                ods.export_params(query, limit=limit),
+                f"{info.dataset_id} export",
+            )
+            frame = ods.parse_export(
+                data, types=types, source=_SOURCE, error=EREDESError
+            )
+        frame = _shaped(frame.iloc[:wanted], info, select or group_by)
+        return to_polars(frame, self.distribution) if as_polars else frame
+
+    # ------------------------------------------------------------------ #
+    # Files
+    # ------------------------------------------------------------------ #
+    def to_file(
+        self,
+        output: str | Path,
+        dataset: str,
+        filters: Mapping[str, object] | None = None,
+        **options: Any,
+    ) -> int:
+        """Write a dataset's records to a CSV, Excel, Parquet or JSON file.
+
+        The format follows the extension (``.csv``, ``.xlsx``, ``.parquet``,
+        ``.json``). Excel has no time zones, so UTC datetimes are written
+        there without their offset.
+
+        Args:
+            output: The file to write; its folder must exist.
+            dataset: A dataset id or short name.
+            filters: See :meth:`records`.
+            **options: Any other keyword option of :meth:`records` (not
+                ``as_polars``).
+
+        Returns:
+            The number of records written.
+        """
+        frame = self.records(dataset, filters, **options, as_polars=False)
+        write_frame(frame, output)
+        return len(frame)
+
+    def update_csv(
+        self,
+        path: str | Path,
+        dataset: str,
+        filters: Mapping[str, object] | None = None,
+        *,
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    ) -> int:
+        """Create or bring up to date a CSV of a dataset's records.
+
+        A missing (or empty) file is filled with every matching record. An
+        existing one is read, the records from ``lookback_days`` before its
+        last date onwards are fetched again, and they replace the stored ones
+        from that date: new records are added, revised ones corrected and
+        withdrawn ones dropped. Pass the same ``filters`` each time.
+
+        Args:
+            path: The CSV file.
+            dataset: A dataset id or short name; it must have a date field.
+            filters: See :meth:`records`.
+            lookback_days: Days before the last stored date fetched again.
+
+        Returns:
+            The number of records fetched (0 when nothing matched).
+
+        Raises:
+            ValueError: If the dataset has no date field, ``lookback_days``
+                is negative, or the file lacks the date field's column.
+        """
+        days = _whole_number(lookback_days, "lookback_days")
+        info = self.dataset(dataset)
+        time_field = info.time_field
+        if time_field is None:
+            msg = f"Dataset {info.dataset_id} has no date field to update by."
+            raise ValueError(msg)
+        empty = _shaped(pd.DataFrame(), info, None)
+        text = [f.name for f in info.fields if f.type == "text"]
+        values = [f.name for f in info.value_fields]
+        stored = read_existing(path, empty, values, text_cols=text)
+        if stored.empty:
+            fresh = self._fetch_all(info.dataset_id, filters, None)
+            write_frame(fresh, path)
+            return len(fresh)
+        if time_field.name not in stored.columns:
+            msg = f"{path} has no {time_field.name!r} column: is it {info.dataset_id}?"
+            raise ValueError(msg)
+        stored = _typed(stored, info)
+        when = stored[time_field.name]
+        cutoff = when.max() - pd.Timedelta(days=days)
+        fresh = self._fetch_all(info.dataset_id, filters, cutoff)
+        kept = stored.loc[(when < cutoff).to_numpy()]
+        merged = pd.concat([kept, fresh], ignore_index=True) if len(kept) else fresh
+        write_frame(merged.reset_index(drop=True), path)
+        return len(fresh)
+
+    def _fetch_all(
+        self,
+        dataset_id: str,
+        filters: Mapping[str, object] | None,
+        start: pd.Timestamp | None,
+    ) -> pd.DataFrame:
+        """Fetch every matching record from ``start`` on, for ``update_csv``.
+
+        Args:
+            dataset_id: The dataset id.
+            filters: See :meth:`records`.
+            start: The first instant kept, or ``None`` for all.
+
+        Returns:
+            The records (a pandas frame).
+        """
+        return self.records(
+            dataset_id,
+            filters,
+            start=None if start is None else _plain(start),
+            max_records=None,
+        )
+
+
+def _joined(value: object) -> str | None:
+    """Join a list of catalog values (themes, keywords) into one text.
+
+    Args:
+        value: A list, a single value or ``None``.
+
+    Returns:
+        The values joined by ``"; "``, or ``None``.
+    """
+    if isinstance(value, (list, tuple)):
+        return "; ".join(str(v) for v in value) or None
+    return None if value is None or pd.isna(value) else str(value)
+
+
+def _typed(stored: pd.DataFrame, info: DatasetInfo) -> pd.DataFrame:
+    """Give the columns of a CSV read back the types :meth:`records` returns.
+
+    Args:
+        stored: The CSV's records (text, with numbers parsed).
+        info: The dataset's description.
+
+    Returns:
+        A copy with ``date`` fields as naive timestamps, ``datetime`` fields
+        as UTC timestamps and ``int`` fields as ``Int64``, so stored and
+        fresh records are written alike.
+    """
+    frame = stored.copy()
+    for item in info.fields:
+        if item.name not in frame.columns:
+            continue
+        if item.type in {"date", "datetime"}:
+            frame[item.name] = pd.to_datetime(
+                frame[item.name], format="ISO8601", utc=item.type == "datetime"
+            )
+        elif item.type == "int":
+            frame[item.name] = pd.to_numeric(frame[item.name]).astype("Int64")
+    return frame
+
+
+def _shaped(frame: pd.DataFrame, info: DatasetInfo, select: str | None) -> pd.DataFrame:
+    """Put a frame's columns in the dataset's order, with typed empty columns.
+
+    Args:
+        frame: The records.
+        info: The dataset's description.
+        select: The ``select`` (or ``group_by``) clause sent, if any: its
+            columns are kept as the portal named them.
+
+    Returns:
+        A frame with a fresh index. Without a ``select``, every field is a
+        column (an empty result keeps them, typed); fields the portal did not
+        send are added empty.
+    """
+    if select is not None:
+        return frame.reset_index(drop=True)
+    columns: dict[str, pd.Series] = {}
+    for item in info.fields:
+        if item.name in frame.columns:
+            columns[item.name] = frame[item.name].reset_index(drop=True)
+        else:
+            dtype = _EMPTY_DTYPES.get(item.type, "object")
+            columns[item.name] = pd.Series([None] * len(frame), dtype=dtype)
+    extra = [c for c in frame.columns if c not in columns]
+    for name in extra:
+        columns[name] = frame[name].reset_index(drop=True)
+    return pd.DataFrame(columns, index=pd.RangeIndex(len(frame)))

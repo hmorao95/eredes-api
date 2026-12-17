@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "eredes-api: A typed Python wrapper for the E-REDES open data portal"
+abstract: >-
+  A typed Python wrapper for the open data portal of E-REDES, the operator of
+  mainland Portugal's electricity distribution grid. It lists and describes
+  the portal's datasets and fetches their records, filtered on the server, as
+  typed pandas or polars DataFrames, through the Opendatasoft Explore API v2.1.
+type: software
+authors:
+  - family-names: "Morão"
+    given-names: "Hugo"
+    email: "132693995+hmorao95@users.noreply.github.com"
+version: "0.1.0"
+date-released: "2026-12-17"
+license: MIT
+repository-code: "https://github.com/hmorao95/eredes-api"
+url: "https://github.com/hmorao95/eredes-api"
+keywords:
+  - energy
+  - electricity
+  - portugal
+  - e-redes
+  - opendatasoft
