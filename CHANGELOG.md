@@ -13,6 +13,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `select="min(data) as first, count(*) as n"`). The portal repeats such a
   summary once per matching record, so the client exported every copy and,
   past `max_records` records, refused the query. It now asks for one row.
+- `records` with `group_by` returns every group. When there were more than 100
+  and no `limit` (or one above 100) was given, such as billed consumption by
+  municipality, it returned only the first 100 without a warning: the portal
+  reports the number of groups it sent as the total. An answer of exactly 100
+  groups is now followed by an export of all of them, and `max_records` counts
+  groups. Run such queries again, and rewrite files made from them.
+- A `date` field used in `group_by` comes back as a naive timestamp, as in
+  every other answer. It came back in UTC, so merging or comparing it with
+  ungrouped records failed. Files written from such answers now hold
+  `2026-01-01` instead of `2026-01-01 00:00:00+00:00`.
+- `update_csv` on `consumption-forecast` replaces stored forecasts with the
+  measurements published since. It re-read only the last 31 days of the file,
+  which ends on 31 December, so forecasts for earlier months stayed for good.
+  The dataset is now fetched whole on every run; run `update_csv` once to
+  correct an existing file, as long as the portal still publishes its dates.
 
 ## [0.1.0] - 2026-12-17
 

@@ -31,6 +31,8 @@ Datasets
 .. autodata:: eredes.datasets.SHORTCUTS
    :no-value:
 
+.. autodata:: eredes.datasets.FORECASTS
+
 .. autoclass:: eredes.datasets.Shortcut
    :exclude-members: dataset_id, description
 

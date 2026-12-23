@@ -333,7 +333,7 @@ class EREDESCLI:
             dataset: A dataset id or short name (with a date field).
             filters: The same filters each time (see ``data``).
             lookback_days: Days before the last stored date fetched again,
-                to pick up revisions.
+                to pick up revisions (consumption-forecast is fetched whole).
 
         Returns:
             A status line with the number of records fetched.

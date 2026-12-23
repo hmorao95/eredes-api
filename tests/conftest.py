@@ -32,6 +32,7 @@ BASE = "https://e-redes.opendatasoft.com/api/explore/v2.1"
 
 NATIONAL = "consumo-total-nacional"
 MUNICIPAL = "3-consumos-faturados-por-municipio-ultimos-10-anos"
+FORECAST = "previsao-de-consumo"
 PLACES = "districts-portugal"
 
 
@@ -57,6 +58,10 @@ def meta(dataset_id: str) -> dict[str, Any]:
             _field("dia", "text", "Day"),
             _field("date", "date", "Date", "day"),
             _field("bt", "double", "Low Voltage (kWh)"),
+            _field("total", "double", "Total (kWh)"),
+        ],
+        FORECAST: [
+            _field("datahora", "datetime", "Date/Time", "minute"),
             _field("total", "double", "Total (kWh)"),
         ],
         MUNICIPAL: [
@@ -164,6 +169,32 @@ def add_records(
 def add_export(dataset_id: str, rows: list[dict[str, Any]]) -> None:
     """Register a made-up JSON export."""
     add(f"catalog/datasets/{dataset_id}/exports/json", rows)
+
+
+def add_groups(dataset_id: str, rows: list[dict[str, Any]]) -> None:
+    """Register the answers to a grouped query, from the records and the export.
+
+    Both honour ``limit``, and as on the portal ``total_count`` is the number
+    of groups sent, not of all groups.
+    """
+
+    def cut(request: Any) -> list[dict[str, Any]]:
+        sent = parse_qs(urlsplit(str(request.url)).query)
+        return rows[: int(sent["limit"][0])] if "limit" in sent else rows
+
+    root = f"{BASE}/catalog/datasets/{dataset_id}"
+    responses.add_callback(
+        responses.GET,
+        f"{root}/records",
+        callback=lambda r: (200, {}, json.dumps(page(cut(r)))),
+        content_type="application/json",
+    )
+    responses.add_callback(
+        responses.GET,
+        f"{root}/exports/json",
+        callback=lambda r: (200, {}, json.dumps(cut(r))),
+        content_type="application/json",
+    )
 
 
 def params(call_index: int) -> dict[str, list[str]]:
