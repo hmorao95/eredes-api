@@ -26,7 +26,7 @@ from wrapkit.incremental import read_existing
 from wrapkit.io import write_frame
 from wrapkit.log import package_logger
 
-from eredes.datasets import resolve
+from eredes.datasets import FORECASTS, resolve
 from eredes.exceptions import (
     BlockedError,
     DatasetNotFoundError,
@@ -525,7 +525,9 @@ class EREDESClient(BaseClient):
 
         Up to 100 matching records come in one request to the records
         endpoint; more come in a second request, to the exports endpoint,
-        which sends them all at once.
+        which sends them all at once. With a ``group_by`` the portal does not
+        say how many groups there are, so an answer of exactly 100 groups is
+        followed by the export too.
 
         Args:
             dataset: A dataset id or short name.
@@ -555,7 +557,8 @@ class EREDESClient(BaseClient):
             limit: The most records to return; all by default.
             max_records: Refuse (``ValueError``) a request that matches more
                 records than this and has no ``limit``, before downloading
-                them; ``None`` lifts the guard.
+                them; ``None`` lifts the guard. With a ``group_by`` it counts
+                groups, and at most ``max_records + 1`` are downloaded.
             as_polars: Return a polars frame (needs the ``polars`` extra).
 
         Returns:
@@ -596,29 +599,61 @@ class EREDESClient(BaseClient):
         total, frame = ods.parse_records(
             data, types=types, source=_SOURCE, error=EREDESError
         )
-        wanted = (
-            len(frame) if summary else total if limit is None else min(limit, total)
-        )
-        if wanted > len(frame):
-            if limit is None and max_records is not None and wanted > max_records:
-                msg = (
-                    f"{wanted} records of {info.dataset_id} match; that is more "
-                    f"than max_records={max_records}. Narrow the request (filters, "
-                    "start, end), set a limit, or raise max_records (None lifts "
-                    "the guard)."
-                )
-                raise ValueError(msg)
-            self.logger.info("Exporting %d records of %s", wanted, info.dataset_id)
-            data = self._get(
-                ods.export_url(self.base_url, info.dataset_id, "json"),
-                ods.export_params(query, limit=limit),
-                f"{info.dataset_id} export",
-            )
-            frame = ods.parse_export(
-                data, types=types, source=_SOURCE, error=EREDESError
-            )
-        frame = _shaped(frame.iloc[:wanted], info, select or group_by)
+        grouped = group_by is not None
+        if grouped:
+            # total_count counts the groups in this answer, not all of them, so
+            # a full page may have left some out.
+            more = len(frame) == page and (limit is None or limit > page)
+        else:
+            wanted = total if limit is None else min(limit, total)
+            more = not summary and wanted > len(frame)
+        if more:
+            guard = max_records if limit is None else None
+            if guard is not None and not grouped and total > guard:
+                raise ValueError(_too_many(f"{total} records", info.dataset_id, guard))
+            frame = self._export(info, query, limit=limit, guard=guard)
+        frame = _shaped(frame.iloc[:limit], info, select or group_by)
         return to_polars(frame, self.distribution) if as_polars else frame
+
+    def _export(
+        self,
+        info: DatasetInfo,
+        query: ods.Query,
+        *,
+        limit: int | None,
+        guard: int | None,
+    ) -> pd.DataFrame:
+        """Fetch a query's records, or groups, from the exports endpoint.
+
+        Args:
+            info: The dataset's description.
+            query: The query.
+            limit: The most records to ask for, or ``None`` for all.
+            guard: The most groups accepted from a query with a ``group_by``,
+                whose number is not known beforehand, or ``None`` for any.
+
+        Returns:
+            The records, typed.
+
+        Raises:
+            ValueError: If there are more groups than ``guard``.
+        """
+        if query.group_by is None:
+            guard = None
+        self.logger.info("Exporting the records of %s", info.dataset_id)
+        data = self._get(
+            ods.export_url(self.base_url, info.dataset_id, "json"),
+            # One group past the guard is enough to refuse the request.
+            ods.export_params(query, limit=limit if guard is None else guard + 1),
+            f"{info.dataset_id} export",
+        )
+        frame = ods.parse_export(
+            data, types=info.types, source=_SOURCE, error=EREDESError
+        )
+        if guard is not None and len(frame) > guard:
+            count = f"More than {guard} groups"
+            raise ValueError(_too_many(count, info.dataset_id, guard))
+        return frame
 
     # ------------------------------------------------------------------ #
     # Files
@@ -666,11 +701,18 @@ class EREDESClient(BaseClient):
         from that date: new records are added, revised ones corrected and
         withdrawn ones dropped. Pass the same ``filters`` each time.
 
+        A dataset that ends in forecasts (:data:`eredes.datasets.FORECASTS`:
+        ``consumption-forecast``) is fetched whole on every run, whatever
+        ``lookback_days`` says, so that measurements replace the forecasts
+        stored earlier. Stored records older than the portal's first one are
+        kept.
+
         Args:
             path: The CSV file.
             dataset: A dataset id or short name; it must have a date field.
             filters: See :meth:`records`.
-            lookback_days: Days before the last stored date fetched again.
+            lookback_days: Days before the last stored date fetched again (not
+                used for a dataset that ends in forecasts).
 
         Returns:
             The number of records fetched (0 when nothing matched).
@@ -699,7 +741,16 @@ class EREDESClient(BaseClient):
         stored = _typed(stored, info)
         when = stored[time_field.name]
         cutoff = when.max() - pd.Timedelta(days=days)
-        fresh = self._fetch_all(info.dataset_id, filters, cutoff)
+        if info.dataset_id in FORECASTS:
+            # The last date is a forecast, months after the last measurement, so
+            # it does not tell which records have changed: read them all again.
+            # Stored records from before the portal's first one are kept.
+            fresh = self._fetch_all(info.dataset_id, filters, None)
+            if fresh.empty:
+                return 0
+            cutoff = fresh[time_field.name].min()
+        else:
+            fresh = self._fetch_all(info.dataset_id, filters, cutoff)
         kept = stored.loc[(when < cutoff).to_numpy()]
         merged = pd.concat([kept, fresh], ignore_index=True) if len(kept) else fresh
         write_frame(merged.reset_index(drop=True), path)
@@ -727,6 +778,24 @@ class EREDESClient(BaseClient):
             start=None if start is None else _plain(start),
             max_records=None,
         )
+
+
+def _too_many(count: str, dataset_id: str, max_records: int) -> str:
+    """Say that a request matches more than ``max_records``.
+
+    Args:
+        count: What matches, such as ``"300000 records"``.
+        dataset_id: The dataset id.
+        max_records: The guard.
+
+    Returns:
+        The message, with the ways out.
+    """
+    return (
+        f"{count} of {dataset_id} match; that is more than "
+        f"max_records={max_records}. Narrow the request (filters, start, end), "
+        "set a limit, or raise max_records (None lifts the guard)."
+    )
 
 
 def _joined(value: object) -> str | None:
@@ -768,6 +837,29 @@ def _typed(stored: pd.DataFrame, info: DatasetInfo) -> pd.DataFrame:
     return frame
 
 
+def _naive_dates(frame: pd.DataFrame, info: DatasetInfo) -> pd.DataFrame:
+    """Drop the time zone the portal puts on ``date`` fields in grouped answers.
+
+    A ``date`` field is sent as ``2026-09`` or ``2026-09-01`` in plain records
+    but as ``2026-09-01T00:00:00+00:00`` with a ``group_by``.
+
+    Args:
+        frame: The records.
+        info: The dataset's description.
+
+    Returns:
+        The records with every ``date`` field as naive timestamps.
+    """
+    aware = [
+        f.name
+        for f in info.fields
+        if f.type == "date"
+        and f.name in frame.columns
+        and isinstance(frame[f.name].dtype, pd.DatetimeTZDtype)
+    ]
+    return frame.assign(**{name: frame[name].dt.tz_localize(None) for name in aware})
+
+
 def _shaped(frame: pd.DataFrame, info: DatasetInfo, select: str | None) -> pd.DataFrame:
     """Put a frame's columns in the dataset's order, with typed empty columns.
 
@@ -782,6 +874,7 @@ def _shaped(frame: pd.DataFrame, info: DatasetInfo, select: str | None) -> pd.Da
         column (an empty result keeps them, typed); fields the portal did not
         send are added empty.
     """
+    frame = _naive_dates(frame, info)
     if select is not None:
         return frame.reset_index(drop=True)
     columns: dict[str, pd.Series] = {}

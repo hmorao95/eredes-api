@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-__all__ = ["SHORTCUTS", "Shortcut", "resolve"]
+__all__ = ["FORECASTS", "SHORTCUTS", "Shortcut", "resolve"]
 
 
 class Shortcut(NamedTuple):
@@ -87,6 +87,11 @@ SHORTCUTS: dict[str, Shortcut] = {
         "Service continuity indicators by municipality",
     ),
 }
+
+
+#: Ids of the datasets that hold forecasts, which the portal later replaces with
+#: measurements: their last date does not tell how far the measurements go.
+FORECASTS = frozenset({"previsao-de-consumo"})
 
 
 def resolve(name: str) -> str:

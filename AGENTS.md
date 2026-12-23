@@ -174,7 +174,13 @@ Checked live on 17 December 2026 with about 40 small requests.
   text fields. `date'2026-12-15T01:00:00'` literals compare with datetime
   fields; datetimes are stored and sent in UTC (`+00:00`).
 - With `group_by`, a grouped `date` field comes back as a datetime with an
-  offset (`2026-07-01T00:00:00+00:00`).
+  offset (`2026-07-01T00:00:00+00:00`); `_naive_dates` drops it.
+- With `group_by`, `total_count` is the number of groups **sent**, not of all
+  groups (23 December 2026: municipal consumption by `concelho` gives 100 with
+  `limit=100` and 296 with `limit=1000`). `records` therefore takes a full page
+  as a sign of more groups and goes to the export. wrapkit's
+  `opendatasoft` helpers `pages` and `needs_export` rely on the total: do not
+  use them for grouped queries.
 - An aggregate in `select` without `group_by` (`select=count(*) as n`) is
   **not** collapsed: the summary row is repeated once per matching record (up
   to the limit, and in exports for all of them), and `total_count` is the
@@ -192,7 +198,8 @@ Checked live on 17 December 2026 with about 40 small requests.
 - `energia-injetada-na-rede-de-distribuicao`: `datahora`, ..., `cogeracao`,
   `eolica`, `fotovoltaica`, `hidrica`, `outras_tecnologias`, `rede_dist`.
 - `previsao-de-consumo`: like `consumo-total-nacional` (`data`, `hora`),
-  measured so far and forecast to the end of the year.
+  measured so far and forecast to the end of the year (`FORECASTS`:
+  `update_csv` fetches it whole, since its last date is always 31 December).
 - `3-consumos-faturados-por-municipio-ultimos-10-anos`: `data` (date, month),
   `ano`, `mes`, `distrito`, `concelho`, `freguesia` (upper case),
   `nivel_de_tensao` (`Baixa Tensão`; `Muito Alta, Alta e Média Tensões`),

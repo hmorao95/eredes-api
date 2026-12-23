@@ -17,11 +17,13 @@ from eredes import (
     QuotaExceededError,
 )
 from tests.conftest import (
+    FORECAST,
     MUNICIPAL,
     NATIONAL,
     PLACES,
     add,
     add_export,
+    add_groups,
     add_meta,
     add_records,
     meta,
@@ -604,3 +606,115 @@ def test_records_plain_select_still_exports(client):
     assert len(frame) == 101
     assert params(1)["limit"] == ["100"]
     assert len(responses.calls) == 3
+
+
+def _groups(count: int) -> list[dict[str, object]]:
+    """Return ``count`` made-up monthly groups as the portal sends them."""
+    months = pd.date_range("2001-01-01", periods=count, freq="MS")
+    return [
+        {"data": f"{month:%Y-%m-%d}T00:00:00+00:00", "n": i}
+        for i, month in enumerate(months)
+    ]
+
+
+_BY_MONTH = {"select": "data, count(*) as n", "group_by": "data"}
+
+
+@pytest.mark.parametrize(
+    ("groups", "options", "rows", "requests"),
+    [
+        (0, {}, 0, ["records"]),
+        (99, {}, 99, ["records"]),
+        # A full page may be all there is; only the export can tell.
+        (100, {}, 100, ["records", "json"]),
+        (101, {}, 101, ["records", "json"]),
+        (250, {"max_records": None}, 250, ["records", "json"]),
+        (250, {"max_records": 250}, 250, ["records", "json"]),
+        (250, {"limit": 0}, 0, ["records"]),
+        (250, {"limit": 30}, 30, ["records"]),
+        (250, {"limit": 100}, 100, ["records"]),
+        (250, {"limit": 120}, 120, ["records", "json"]),
+        (110, {"limit": 120}, 110, ["records", "json"]),
+        # A limit replaces the guard, as without group_by.
+        (250, {"limit": 120, "max_records": 110}, 120, ["records", "json"]),
+    ],
+)
+@responses.activate
+def test_records_returns_every_group(client, groups, options, rows, requests):
+    """The portal's total for a grouped query counts only the groups sent."""
+    add_meta(MUNICIPAL)
+    add_groups(MUNICIPAL, _groups(groups))
+    frame = client.records(MUNICIPAL, **_BY_MONTH, **options)
+    assert frame.get("n", pd.Series(dtype=int)).tolist() == list(range(rows))
+    sent = [path_of(i).rsplit("/", 1)[1] for i in range(1, len(responses.calls))]
+    assert sent == requests
+
+
+@pytest.mark.parametrize("guard", [50, 100, 249])
+@responses.activate
+def test_records_guard_counts_groups(client, guard):
+    """Too many groups are refused after one more than max_records."""
+    add_meta(MUNICIPAL)
+    add_groups(MUNICIPAL, _groups(250))
+    with pytest.raises(
+        ValueError, match=rf"More than {guard} groups .* max_records={guard}"
+    ):
+        client.records(MUNICIPAL, **_BY_MONTH, max_records=guard)
+    assert params(2)["limit"] == [str(guard + 1)]
+
+
+@pytest.mark.parametrize("groups", [2, 150])
+@responses.activate
+def test_records_grouped_dates_are_naive(client, groups):
+    """A grouped date field matches the same field in ungrouped records."""
+    add_meta(MUNICIPAL)
+    add_groups(MUNICIPAL, _groups(groups))
+    grouped = client.records(MUNICIPAL, **_BY_MONTH)
+    assert grouped["data"].iloc[1] == pd.Timestamp("2001-02-01")
+    responses.reset()
+    add_records(MUNICIPAL, [{"data": "2001-02", "energia_ativa_kwh": 5.0}])
+    plain = client.records(MUNICIPAL)
+    assert plain.merge(grouped, on="data")["n"].tolist() == [1]
+
+
+def _forecast_rows(measured: int, days: int = 200) -> list[dict[str, object]]:
+    """Return one made-up record a day: 2.0 if measured, 1.0 if forecast."""
+    return [
+        {"datahora": f"{day:%Y-%m-%d}T00:00:00+00:00", "total": 2.0 - (i >= measured)}
+        for i, day in enumerate(pd.date_range("2026-06-15", periods=days))
+    ]
+
+
+@responses.activate
+def test_update_csv_replaces_forecasts(client, tmp_path):
+    """Measurements replace the stored forecasts, however old they are."""
+    path = tmp_path / "forecast.csv"
+    add_meta(FORECAST)
+    for measured in (20, 150):
+        rows = _forecast_rows(measured)
+        add_records(FORECAST, rows[:100], total=len(rows))
+        add_export(FORECAST, rows)
+        assert client.update_csv(path, "consumption-forecast") == len(rows)
+        assert "where" not in params(-1)
+    stored = pd.read_csv(path)
+    assert stored["total"].tolist() == [2.0] * 150 + [1.0] * 50
+
+
+@responses.activate
+def test_update_csv_forecasts_keep_earlier_records(client, tmp_path):
+    """Records the portal no longer publishes stay in the file."""
+    path = tmp_path / "forecast.csv"
+    rows = _forecast_rows(measured=10, days=20)
+    add_meta(FORECAST)
+    add_records(FORECAST, rows)
+    client.update_csv(path, FORECAST)
+    add_records(FORECAST, _forecast_rows(measured=20, days=20)[5:])
+    assert client.update_csv(path, FORECAST, lookback_days=1) == 15
+    stored = pd.read_csv(path)
+    assert len(stored) == 20
+    assert stored["total"].tolist() == [2.0] * 20
+    # An empty answer leaves the file as it was.
+    before = path.read_bytes()
+    add_records(FORECAST, [])
+    assert client.update_csv(path, FORECAST) == 0
+    assert path.read_bytes() == before

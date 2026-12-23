@@ -86,6 +86,9 @@ level). `client.fields(dataset)` gives each field's English label and type.
 The first description of a dataset costs one request (it is kept for the
 client's life). Then up to 100 matching records come in one request; more come
 in a second request to the export endpoint, which sends every match at once.
+With `group_by` the portal does not say how many groups there are, so an
+answer of exactly 100 groups is followed by the export too, and `max_records`
+counts groups.
 A request matching more than `max_records` (250,000 by default) records stops
 with a `ValueError` before the export: narrow it, set `limit`, or pass
 `max_records=None`. The largest datasets (hourly consumption by postal code,
@@ -107,6 +110,10 @@ reads the file, fetches the records from `lookback_days` (31 by default) before
 its last date, and replaces the stored ones from that date: new records are
 added and revised ones corrected (billed consumption is revised when bills are
 corrected). Pass the same filters each time.
+
+`consumption-forecast` ends in forecasts that the portal later replaces with
+measurements, so `update_csv` fetches that dataset whole on every run, whatever
+`lookback_days` says. Stored records older than the portal's first one are kept.
 
 ## Cache
 
