@@ -23,6 +23,7 @@ from tests.conftest import (
     NATIONAL,
     PLACES,
     add,
+    add_counts,
     add_export,
     add_groups,
     add_meta,
@@ -702,6 +703,7 @@ def test_update_csv_creates_then_updates(client, tmp_path):
     newer = national_rows(100, start="2026-01-02T01:45:00")
     newer[0]["total"] = -1.0  # a revised value
     add_records(NATIONAL, newer)
+    add_counts(NATIONAL, "datahora", rows[:103])
     assert client.update_csv(path, NATIONAL, lookback_days=1) == 100
     assert params(3)["where"] == ["`datahora` >= date'2026-01-02T01:45:00+00:00'"]
     updated = pd.read_csv(path, dtype=str)
@@ -720,6 +722,7 @@ def test_update_csv_monthly_with_filters(client, tmp_path):
     add_records(MUNICIPAL, municipal_rows())
     assert client.update_csv(path, MUNICIPAL, {"coddistrito": ["11", "13"]}) == 4
     add_records(MUNICIPAL, municipal_rows()[2:])
+    add_counts(MUNICIPAL, "data", municipal_rows()[:2])
     assert (
         client.update_csv(
             path, MUNICIPAL, {"coddistrito": ["11", "13"]}, lookback_days=0

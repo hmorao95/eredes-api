@@ -60,6 +60,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_records` below 100 works. The number of matches was compared with it only
   before an export, so up to 100 records came back whatever it said. It counts
   groups in the same way.
+- `update_csv` gives a place or code that is new to a file its whole history. A
+  municipality added to the filters, or added by the portal with its past months,
+  got only the last 31 days, without a message, and later runs never filled the
+  gap. Each update now counts the portal's earlier records by month, one more
+  small request, and fetches again the months in which the file has fewer, never
+  the whole file for a few late records. More than 50,000 such records are
+  announced in the log before the download starts. **A file with such a gap is
+  completed by its next `update_csv`**, if run with the same filters; nothing need
+  be deleted. To recognise one, compare the first date of each place. Records that
+  the portal publishes more than 31 days after their date are picked up in the same
+  way.
+- `update_csv` warns when the portal has replaced a name by another in all its
+  records: the file keeps the old name before the look-back. **Delete such a file**
+  (one place ends where another begins, 31 days before an update) and run again to
+  have the new name throughout.
 - `update_csv` stops with a `ValueError`, and leaves the file as it was, when no
   record matches from the look-back on although the file holds some. It removed
   them, and 31 days more at every further run, so a scheduled job with a spelling
