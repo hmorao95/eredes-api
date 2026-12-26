@@ -27,6 +27,7 @@ from typing import (
 )
 
 import pandas as pd
+import requests
 from wrapkit import opendatasoft as ods
 from wrapkit.client import BaseClient
 from wrapkit.frames import as_polars as to_polars
@@ -53,7 +54,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import polars as pl
-    import requests
     from wrapkit.client import ClientOptions
 
     from eredes.models import Field
@@ -774,16 +774,17 @@ class EREDESClient(BaseClient):
 
         Returns:
             The number of records fetched. It is 0 when nothing matches yet and
-            the file is new or holds no records, and when nothing of a dataset
-            that ends in forecasts matches (a warning in the log says so).
+            the file is new or holds no records. It is 0 too, with a warning in
+            the log and the file left as it was, when the portal has withdrawn
+            the file's last records but still has earlier ones, and when nothing
+            of a dataset that ends in forecasts matches.
 
         Raises:
             ValueError: If the dataset has no date field, ``lookback_days``
                 is negative, the file's name is that of another format, the
                 file has columns that are not fields of the dataset, or no
-                record matches from the look-back on although the file holds
-                some (a mistake in ``filters``, most often). The file is left
-                as it was.
+                record matches at all although the file holds some (a mistake
+                in ``filters``, most often). The file is left as it was.
         """
         days = _whole_number(lookback_days, "lookback_days")
         if frame_format(path) != "csv":
@@ -825,9 +826,23 @@ class EREDESClient(BaseClient):
             held = len(stored) if whole else (when >= cutoff).sum()
             msg = (
                 f"{info.dataset_id} has no record{since} that matches, but {path} "
-                f"holds {held}; it was left as it was. Check the filters (values are "
-                "compared exactly). If the portal has withdrawn these records, delete "
-                "the file and run again."
+                f"holds {held}; it was left as it was. "
+            )
+            # One more small request tells records that the portal has withdrawn
+            # (earlier ones still match) from a misspelt filter (none does).
+            if not whole and len(
+                self.records(info.dataset_id, selection, end=cutoff, limit=1)
+            ):
+                msg += (
+                    "The portal has earlier ones that match: it has withdrawn these, "
+                    "or the filters are not the ones of this file. They stay in the "
+                    "file until newer ones come."
+                )
+                self.logger.warning(msg)
+                return 0
+            msg += (
+                "Check the filters (values are compared exactly). If the portal has "
+                "renamed or withdrawn these records, keep this file and start another."
             )
             if whole:
                 self.logger.warning(msg)
@@ -881,6 +896,7 @@ class EREDESClient(BaseClient):
             EREDESError: If the portal does not count the records of a file
                 that lacks a field. Otherwise the log says so and the next
                 update counts them.
+            RequestException: If the connection fails, in the same case.
         """
         name = cast("Field", info.time_field).name
         early = (stored[name] < cutoff).to_numpy()
@@ -895,7 +911,7 @@ class EREDESClient(BaseClient):
             asked[:] = True
         try:
             counts = self._count_by_month(info, filters, kept[name].min(), cutoff)
-        except EREDESError as exc:
+        except (EREDESError, requests.RequestException) as exc:
             if added:
                 raise
             self.logger.warning(
@@ -984,16 +1000,20 @@ class EREDESClient(BaseClient):
         )
         if rows.empty:
             return pd.Series(dtype="int64", index=pd.PeriodIndex([], freq="M"))
-        if not {"on_year", "on_month", "records"} <= set(rows.columns):
-            msg = f"{_SOURCE} sent no counts, but the columns {list(rows.columns)}"
+        counts = rows.reindex(columns=["on_year", "on_month", "records"])
+        counts = counts.apply(pd.to_numeric, errors="coerce")
+        if counts.isna().to_numpy().any():
+            msg = f"{_SOURCE} sent no counts by month, but {rows.iloc[0].to_dict()}"
             raise EREDESError(msg)
         months = pd.PeriodIndex(
             [
                 pd.Period(year=int(year), month=int(month), freq="M")
-                for year, month in zip(rows["on_year"], rows["on_month"], strict=True)
+                for year, month in zip(
+                    counts["on_year"], counts["on_month"], strict=True
+                )
             ]
         )
-        return pd.Series(rows["records"].to_numpy(), index=months).sort_index()
+        return pd.Series(counts["records"].to_numpy(), index=months).sort_index()
 
     def _fetch_months(
         self,

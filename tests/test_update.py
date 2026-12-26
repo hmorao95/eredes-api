@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 import responses
 
 from eredes import EREDESError
@@ -346,9 +347,22 @@ def test_names_that_come_and_go_are_not_reported(client, tmp_path, caplog):
 # --------------------------------------------------------------------------- #
 # The count of the earlier records
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("status", [200, 400])
+_MONTH = {"on_year": 2020, "on_month": 1, "records": 2}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"status": 400, "json": {"error_code": "ODSQLSyntaxError", "message": "x"}},
+        {"body": requests.ReadTimeout("no answer in time")},
+        {"json": {"total_count": 1, "results": [{"n": 1}]}},
+        {"json": {"total_count": 1, "results": [_MONTH | {"on_month": "January"}]}},
+        {"json": {"total_count": 1, "results": [_MONTH | {"on_year": None}]}},
+        {"json": {"total_count": 1, "results": [_MONTH | {"records": None}]}},
+    ],
+)
 @responses.activate
-def test_update_without_a_count(client, tmp_path, caplog, status):
+def test_update_without_a_count(client, tmp_path, caplog, answer):
     """Without a count the update is stored, and the log says what may be missing."""
     path = tmp_path / "file.csv"
     rows = _months("Porto", "2020-01")
@@ -358,7 +372,7 @@ def test_update_without_a_count(client, tmp_path, caplog, status):
     responses.reset()
     add_records(MUNICIPAL, [*rows[-2:], *_months("Faro", "2026-08")])
     url = f"{BASE}/catalog/datasets/{MUNICIPAL}/records"
-    responses.get(url, status=status, json={"total_count": 1, "results": [{"n": 1}]})
+    responses.get(url, **answer)
     assert client.update_csv(path, MUNICIPAL) == 4
     assert _spans(path) == {
         "Faro": (2, "2026-08-01", "2026-09-01"),
@@ -394,6 +408,25 @@ def test_nothing_matches(client, tmp_path, wrong):
         with pytest.raises(ValueError, match=r"no record since 2026-08-01 .* holds 2"):
             client.update_csv(path, MUNICIPAL, {"concelho": wrong})
     assert path.read_bytes() == good
+
+
+@responses.activate
+def test_withdrawn_last_record_is_no_error(client, tmp_path, caplog):
+    """A place whose last record is withdrawn leaves the file, and later updates it."""
+    path, new = tmp_path / "porto.csv", tmp_path / "new.csv"
+    rows = _months("Porto", "2020-01", "2026-05") + _months("Porto", "2026-09")
+    serve(MUNICIPAL, rows)
+    client.update_csv(path, MUNICIPAL, {"concelho": "Porto"})
+    good = path.read_bytes()
+    late = rows.pop()
+    assert client.update_csv(path, MUNICIPAL, {"concelho": "Porto"}) == 0
+    assert "has no record since 2026-08-01 that matches" in caplog.text
+    assert "it has withdrawn these" in caplog.text
+    assert path.read_bytes() == good
+    rows.append({**late, "data": "2026-10"})
+    assert client.update_csv(path, MUNICIPAL, {"concelho": "Porto"}) == 1
+    client.update_csv(new, MUNICIPAL, {"concelho": "Porto"})
+    assert path.read_bytes() == new.read_bytes()
 
 
 @responses.activate
