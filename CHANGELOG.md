@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A filter value of `None`, `NaN` or `pd.NA` keeps the records without a value in
   the field (`is null`). It matched nothing. A file made with one has no record in
   which that field is blank: fetch it again.
+- `--filters "concelho=Lisboa;concelho=Porto"` is refused, with the right form
+  (`concelho=Lisboa|Porto`). Only the last value was used, without a message. A
+  file made with a repeated field holds only that value: fetch it again.
 - An `end` day written in another way than `2026-12-01` (`20261201`,
   `2026/12/01`, `2026-12-1`) is kept, in Python and on the command line. It was
   left out, so a 15-minute dataset lost its last day and a monthly one its whole
@@ -101,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cut in this way** ends in the middle of a line, or earlier than the portal's data;
   an Excel or Parquet file does not open: fetch it again. A file that is read-only,
   open in Excel or in a missing folder is now refused before anything is fetched.
+- The command line refuses an option that the command does not have
+  (`--filter` for `--filters`) before anything is fetched or written. The mistake
+  was reported only at the end, after the file had been replaced by one made
+  without the option.
 
 ## [0.1.0] - 2026-12-17
 

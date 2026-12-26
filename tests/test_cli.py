@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
@@ -21,7 +22,11 @@ from tests.conftest import (
     municipal_rows,
     national_rows,
     params,
+    serve,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_filters_parsing():
@@ -35,6 +40,8 @@ def test_filters_parsing():
     }
     with pytest.raises(ValueError, match="must look like"):
         _filters("concelho")
+    with pytest.raises(ValueError, match=r"names concelho twice.*'concelho=value1\|"):
+        _filters("concelho=Lisboa;nivel=Alta; concelho =Porto")
 
 
 def test_whole():
@@ -157,6 +164,92 @@ def test_to_file_and_update_csv(tmp_path, capsys):
     )
     assert status == f"Fetched 4 records into {csv}"
     assert len(pd.read_csv(csv)) == 4
+
+
+def _refused(command: list[str], path: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    """Return the error of a command that must leave the file at PATH alone."""
+    path.write_bytes(b"an earlier extract")
+    with pytest.raises(SystemExit) as exit_info:
+        main([str(path) if word == "PATH" else word for word in command])
+    assert path.read_bytes() == b"an earlier extract"
+    assert len(responses.calls) == 0
+    if exit_info.value.code == 1:
+        return capsys.readouterr().err
+    # A text as exit code is printed by Python itself, which then exits with 1.
+    return str(exit_info.value.code)
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        (
+            ["to-file", "PATH", MUNICIPAL, "--start", "2026-02", "--end", "2026-01"],
+            "Error: start (2026-02) is after end (2026-01)",
+        ),
+        (
+            ["to-file", "PATH", MUNICIPAL, "--end", "01/12/2026"],
+            "Error: Cannot parse period '01/12/2026'",
+        ),
+        (
+            ["to-file", "PATH", MUNICIPAL, "--filters", "concelho=Faro;concelho=Beja"],
+            "Error: --filters names concelho twice",
+        ),
+        (
+            ["update-csv", "PATH", MUNICIPAL, "--filter", "concelho=Faro"],
+            "Error: this command has no option --filter.",
+        ),
+        (
+            ["update_csv", "PATH", MUNICIPAL, "--look-back=30"],
+            "Error: this command has no option --look-back.",
+        ),
+        (
+            ["to-file", "PATH", MUNICIPAL, "--group-by", "concelho"],
+            "Error: this command has no option --group-by.",
+        ),
+    ],
+)
+@responses.activate
+def test_mistakes_keep_the_file(tmp_path, capsys, command, message):
+    """A mistake in an option is told before anything is asked or written."""
+    assert _refused(command, tmp_path / "x.csv", capsys).startswith(message)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--log-level", "info", "shortcuts"],
+        ["shortcuts", "--log-level=info"],
+        ["shortcuts", "--log_level", "info"],
+        ["--no-cache", "shortcuts"],
+        ["shortcuts", "--", "--separator=X"],
+    ],
+)
+def test_known_options_pass(capsys, argv):
+    """The options of every command are taken before and after it, in any spelling."""
+    assert main(argv).startswith("name,dataset_id,description")
+
+
+@responses.activate
+def test_days_with_one_reading(capsys):
+    """A day written day first is read when it is clear, and kept whole."""
+    serve(MUNICIPAL, municipal_rows())
+    for end, records in (("13/12/2026", 4), ("20260201", 4), ("01/2026", 2)):
+        text = main(["data", MUNICIPAL, "--end", end])
+        assert len(text.splitlines()) == 1 + records
+
+
+@responses.activate
+def test_update_with_a_misspelt_filter_exits_1(tmp_path, capsys):
+    """A filter that matches nothing prints an error and leaves the file alone."""
+    path = tmp_path / "m.csv"
+    serve(MUNICIPAL, municipal_rows())
+    main(["update-csv", str(path), MUNICIPAL])
+    good = path.read_bytes()
+    with pytest.raises(SystemExit) as exit_info:
+        main(["update-csv", str(path), MUNICIPAL, "--filters", "concelho=lisboa"])
+    assert exit_info.value.code == 1
+    assert "it was left as it was" in capsys.readouterr().err
+    assert path.read_bytes() == good
 
 
 @responses.activate
