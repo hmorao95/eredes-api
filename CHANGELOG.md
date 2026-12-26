@@ -60,6 +60,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_records` below 100 works. The number of matches was compared with it only
   before an export, so up to 100 records came back whatever it said. It counts
   groups in the same way.
+- `update_csv` stops with a `ValueError`, and leaves the file as it was, when no
+  record matches from the look-back on although the file holds some. It removed
+  them, and 31 days more at every further run, so a scheduled job with a spelling
+  mistake in a filter (`concelho=lisboa`) ate the file away. **Such a file** ends
+  earlier than the portal's data; the next `update_csv` with the right filters
+  restores what the portal still has. A dataset that is late, and a query for which
+  the portal has no records yet, are not errors. For `consumption-forecast` the
+  file stays as it was too, and the log has a warning.
+- `update_csv` refuses a file whose columns are not the dataset's fields. Another
+  dataset dated by a field of the same name (`datahora`, for example) was merged
+  into it, and the recent rows of the first were removed. **Such a file has the
+  columns of both**: delete it and make it again, one file for each dataset. A field
+  that the portal has added since the file was made is filled in for every month,
+  at the cost of fetching the records once more.
+- `update_csv` refuses a name that ends in `.xlsx`, `.parquet` or `.json` at the
+  first run, before any request. It wrote such a file, and the next run failed with
+  a `UnicodeDecodeError` or a parser error. Use a `.csv` name, or `to_file`.
+- A stored record dated in the future no longer stops `update_csv` from reading
+  newer and revised records: the look-back is counted from the last date that is not
+  in the future. **A file with such a date** may lack records and revisions: delete
+  it and run again.
 - `to_file` and `update_csv` replace a file only when the new one is complete. A
   full disk or an interrupted run left half a file and lost the old one. **A CSV
   cut in this way** ends in the middle of a line, or earlier than the portal's data;

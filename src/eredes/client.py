@@ -31,6 +31,7 @@ from wrapkit.client import BaseClient
 from wrapkit.frames import as_polars as to_polars
 from wrapkit.http import RateLimit, RetryPolicy
 from wrapkit.incremental import read_existing
+from wrapkit.io import frame_format
 from wrapkit.log import package_logger
 
 from eredes.datasets import FORECASTS, resolve
@@ -745,32 +746,48 @@ class EREDESClient(BaseClient):
         kept.
 
         Args:
-            path: The CSV file.
+            path: The CSV file, one for each dataset.
             dataset: A dataset id or short name; it must have a date field.
             filters: See :meth:`records`.
             lookback_days: Days before the last stored date fetched again (not
-                used for a dataset that ends in forecasts).
+                used for a dataset that ends in forecasts). A date in the
+                future does not count as the last one.
 
         Returns:
-            The number of records fetched (0 when nothing matched).
+            The number of records fetched. It is 0 when nothing matches yet and
+            the file is new or holds no records, and when nothing of a dataset
+            that ends in forecasts matches (a warning in the log says so).
 
         Raises:
             ValueError: If the dataset has no date field, ``lookback_days``
-                is negative, or the file lacks the date field's column.
+                is negative, the file's name is that of another format, the
+                file has columns that are not fields of the dataset, or no
+                record matches from the look-back on although the file holds
+                some (a mistake in ``filters``, most often). The file is left
+                as it was.
         """
         days = _whole_number(lookback_days, "lookback_days")
+        if frame_format(path) != "csv":
+            msg = (
+                f"update_csv keeps CSV files only, and {path} names another format: "
+                "use a .csv name, or write the file with to_file."
+            )
+            raise ValueError(msg)
         check_target(path)
         info = self.dataset(dataset)
         time_field = info.time_field
         if time_field is None:
             msg = f"Dataset {info.dataset_id} has no date field to update by."
             raise ValueError(msg)
-        empty = _shaped(pd.DataFrame(), info, None)
-        text = [f.name for f in info.fields if f.type == "text"]
-        values = [f.name for f in info.value_fields]
-        stored = read_existing(path, empty, values, text_cols=text)
+        selection = _selection(info, filters)
+        stored = read_existing(
+            path,
+            _shaped(pd.DataFrame(), info, None),
+            [f.name for f in info.value_fields],
+            text_cols=[f.name for f in info.fields if f.type == "text"],
+        )
         if stored.empty:
-            fresh = self._fetch_all(info.dataset_id, filters, None)
+            fresh = self._fetch_all(info.dataset_id, selection, None)
             write_file(fresh, path)
             return len(fresh)
         if time_field.name not in stored.columns:
@@ -778,20 +795,30 @@ class EREDESClient(BaseClient):
             raise ValueError(msg)
         stored = _typed(stored, info)
         when = stored[time_field.name]
-        cutoff = when.max() - pd.Timedelta(days=days)
-        if info.dataset_id in FORECASTS:
-            # The last date is a forecast, months after the last measurement, so
-            # it does not tell which records have changed: read them all again.
-            # Stored records from before the portal's first one are kept.
-            fresh = self._fetch_all(info.dataset_id, filters, None)
-            if fresh.empty:
+        # The last date of these is a forecast, months after the last measurement,
+        # so it does not tell which records have changed: read them all again.
+        whole = info.dataset_id in FORECASTS
+        cutoff = _last_date(when) - pd.Timedelta(days=days)
+        fresh = self._fetch_all(info.dataset_id, selection, None if whole else cutoff)
+        _check_columns(path, stored, fresh, info)
+        if fresh.empty:
+            since = "" if whole else f" since {cutoff:%Y-%m-%d}"
+            held = len(stored) if whole else (when >= cutoff).sum()
+            msg = (
+                f"{info.dataset_id} has no record{since} that matches, but {path} "
+                f"holds {held}; it was left as it was. Check the filters (values are "
+                "compared exactly). If the portal has withdrawn these records, delete "
+                "the file and run again."
+            )
+            if whole:
+                self.logger.warning(msg)
                 return 0
-            cutoff = fresh[time_field.name].min()
-        else:
-            fresh = self._fetch_all(info.dataset_id, filters, cutoff)
-        kept = stored.loc[(when < cutoff).to_numpy()]
+            raise ValueError(msg)
+        # Stored records from before the portal's first forecast are kept.
+        first = fresh[time_field.name].min() if whole else cutoff
+        kept = stored.loc[(when < first).to_numpy()]
         merged = pd.concat([kept, fresh], ignore_index=True) if len(kept) else fresh
-        write_file(merged.reset_index(drop=True), path)
+        write_file(merged, path)
         return len(fresh)
 
     def _fetch_all(
@@ -834,6 +861,52 @@ def _too_many(count: str, dataset_id: str, max_records: int) -> str:
         f"max_records={max_records}. Narrow the request (filters, start, end), "
         "set a limit, or raise max_records (None lifts the guard)."
     )
+
+
+def _check_columns(
+    path: str | Path, stored: pd.DataFrame, fresh: pd.DataFrame, info: DatasetInfo
+) -> None:
+    """Refuse to update a file that has columns the dataset does not.
+
+    A field that the file lacks is no reason to refuse: the portal may have
+    added it, and the update fills it in.
+
+    Args:
+        path: The file, for the message.
+        stored: Its records.
+        fresh: Records of the dataset, with a column for every field.
+        info: The dataset's description.
+
+    Raises:
+        ValueError: If the file has another column.
+    """
+    other = [name for name in stored.columns if name not in fresh.columns]
+    if other:
+        msg = (
+            f"{path} has the columns {other}, which are not fields of "
+            f"{info.dataset_id}; it was left as it was. If it holds another dataset, "
+            "use another file: one for each dataset. If the portal has renamed or "
+            "removed these fields, or you added the columns, take them out of the "
+            "file, or delete it, and run again."
+        )
+        raise ValueError(msg)
+
+
+def _last_date(when: pd.Series) -> pd.Timestamp:
+    """Return the date from which the look-back of an update is counted.
+
+    Args:
+        when: The dates of the stored records.
+
+    Returns:
+        The last one that is not in the future: a record dated years ahead by
+        mistake must not keep later updates from reading anything else. The last
+        one of all when every date is in the future.
+    """
+    now = pd.Timestamp.now(tz="UTC")
+    past = when[when <= (now if when.dt.tz else now.tz_localize(None))]
+    last: pd.Timestamp = (when if past.empty else past).max()
+    return last
 
 
 def _joined(value: object) -> str | None:
