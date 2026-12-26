@@ -556,6 +556,23 @@ def test_records_guard(client):
     assert len(client.records(NATIONAL, max_records=None)) == 300
 
 
+@pytest.mark.parametrize(
+    ("matches", "guard", "refused"),
+    [(80, 50, True), (5, 0, True), (100, 99, True), (100, 100, False), (0, 0, False)],
+)
+@responses.activate
+def test_records_guard_below_a_page(client, matches, guard, refused):
+    """A guard below 100 holds too, although no export would be needed."""
+    serve(NATIONAL, national_rows(matches))
+    if refused:
+        with pytest.raises(ValueError, match=rf"{matches} records .*={guard}\."):
+            client.records(NATIONAL, max_records=guard)
+    else:
+        assert len(client.records(NATIONAL, max_records=guard)) == matches
+    # A limit replaces the guard.
+    assert len(client.records(NATIONAL, max_records=guard, limit=3)) == min(3, matches)
+
+
 @responses.activate
 def test_records_bad_numbers(client):
     """Limit and max_records must be whole numbers of zero or more."""
@@ -763,6 +780,7 @@ def test_records_aggregate_without_group_by(client):
     assert params(1)["limit"] == ["1"]
     # No export and no max_records refusal.
     assert len(responses.calls) == 2
+    assert len(client.records(NATIONAL, select="count(*) as n", max_records=1)) == 1
 
 
 @responses.activate
@@ -831,6 +849,16 @@ def test_records_guard_counts_groups(client, guard):
     ):
         client.records(MUNICIPAL, **_BY_MONTH, max_records=guard)
     assert params(2)["limit"] == [str(guard + 1)]
+
+
+@responses.activate
+def test_records_guard_counts_few_groups(client):
+    """A guard below the number of groups of one page refuses them."""
+    add_meta(MUNICIPAL)
+    add_groups(MUNICIPAL, _groups(80))
+    with pytest.raises(ValueError, match=r"80 groups .* max_records=79"):
+        client.records(MUNICIPAL, **_BY_MONTH, max_records=79)
+    assert len(client.records(MUNICIPAL, **_BY_MONTH, max_records=80)) == 80
 
 
 @pytest.mark.parametrize("groups", [2, 150])

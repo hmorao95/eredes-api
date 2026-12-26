@@ -584,9 +584,10 @@ class EREDESClient(BaseClient):
                 first, by default.
             limit: The most records to return; all by default.
             max_records: Refuse (``ValueError``) a request that matches more
-                records than this and has no ``limit``, before downloading
-                them; ``None`` lifts the guard. With a ``group_by`` it counts
-                groups, and at most ``max_records + 1`` are downloaded.
+                records than this and has no ``limit``, after the first
+                request (at most 100 records) and before the export; ``None``
+                lifts the guard. With a ``group_by`` it counts groups, and the
+                export asks for at most ``max_records + 1``.
             as_polars: Return a polars frame (needs the ``polars`` extra).
 
         Returns:
@@ -615,17 +616,19 @@ class EREDESClient(BaseClient):
             limit = _whole_number(limit, "limit")
         if max_records is not None:
             max_records = _whole_number(max_records, "max_records")
-        types = info.types
-        url = ods.records_url(self.base_url, info.dataset_id)
         page = ods.MAX_LIMIT if limit is None else min(limit, ods.MAX_LIMIT)
         # An aggregate without group_by comes back repeated once per matching
         # record, so one row is the whole answer.
         summary = group_by is None and bool(select and _AGGREGATE.search(select))
         if summary:
             page = min(page, 1)
-        data = self._get(url, ods.records_params(query, limit=page), info.dataset_id)
+        data = self._get(
+            ods.records_url(self.base_url, info.dataset_id),
+            ods.records_params(query, limit=page),
+            info.dataset_id,
+        )
         total, frame = ods.parse_records(
-            data, types=types, source=_SOURCE, error=EREDESError
+            data, types=info.types, source=_SOURCE, error=EREDESError
         )
         grouped = group_by is not None
         if grouped:
@@ -635,10 +638,14 @@ class EREDESClient(BaseClient):
         else:
             wanted = total if limit is None else min(limit, total)
             more = not summary and wanted > len(frame)
+        guard = max_records if limit is None else None
+        # Where more groups may follow, the export counts them.
+        if guard is not None and not summary and not (grouped and more):
+            count = len(frame) if grouped else total
+            if count > guard:
+                unit = "groups" if grouped else "records"
+                raise ValueError(_too_many(f"{count} {unit}", info.dataset_id, guard))
         if more:
-            guard = max_records if limit is None else None
-            if guard is not None and not grouped and total > guard:
-                raise ValueError(_too_many(f"{total} records", info.dataset_id, guard))
             frame = self._export(info, query, limit=limit, guard=guard)
         frame = _shaped(frame.iloc[:limit], info, select or group_by)
         return to_polars(frame, self.distribution) if as_polars else frame

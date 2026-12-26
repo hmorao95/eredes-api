@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same name, with exit code 0 on the command line. `start` is compared with the
   end of the period that `end` names, so `start="2026-03", end="2026"` is valid.
   **A file written with exchanged dates holds only the header**: fetch it again.
+- `max_records` below 100 works. The number of matches was compared with it only
+  before an export, so up to 100 records came back whatever it said. It counts
+  groups in the same way.
 
 ## [0.1.0] - 2026-12-17
 
