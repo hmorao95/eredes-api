@@ -24,19 +24,20 @@ _SPACES = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES = re.compile(r"\n\s*\n+")
 
 
-def plain_text(markup: str | None) -> str:
+def plain_text(markup: str | float | None) -> str:
     """Turn a description written in HTML into plain text.
 
     Paragraph and line breaks become new lines, other tags are dropped and
     entities (``&amp;``) are decoded.
 
     Args:
-        markup: The HTML, or ``None``.
+        markup: The HTML, or ``None`` or ``NaN`` (a missing text in a pandas
+            column) for none.
 
     Returns:
         The text, with runs of spaces and blank lines collapsed.
     """
-    if not markup:
+    if not isinstance(markup, str):
         return ""
     text = html.unescape(_TAG.sub("", _BREAK.sub("\n", markup)))
     lines = (_SPACES.sub(" ", line).strip() for line in text.split("\n"))

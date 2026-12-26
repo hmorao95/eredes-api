@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which ends on 31 December, so forecasts for earlier months stayed for good.
   The dataset is now fetched whole on every run; run `update_csv` once to
   correct an existing file, as long as the portal still publishes its dates.
+- `datasets()` and `eredes datasets` no longer stop with a `TypeError` when one
+  listed dataset has no description and another has one (with pandas 3): the
+  missing description is an empty text.
 
 ## [0.1.0] - 2026-12-17
 

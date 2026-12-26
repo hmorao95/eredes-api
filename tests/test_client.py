@@ -91,6 +91,20 @@ def test_datasets_fills_missing_metadata(client):
 
 
 @responses.activate
+def test_datasets_with_and_without_description(client):
+    """One dataset without a description does not stop the listing."""
+    bare = meta(PLACES)
+    bare["metas"]["default"]["description"] = None
+    add("catalog/datasets", {"total_count": 2, "results": [meta(NATIONAL), bare]})
+    frame = client.datasets()
+    assert frame["dataset_id"].tolist() == [NATIONAL, PLACES]
+    assert frame["description"].tolist() == [
+        "Made-up data for the tests.\nOne & two",
+        "",
+    ]
+
+
+@responses.activate
 def test_dataset_is_read_once(client):
     """A description is fetched once per client, by id or short name."""
     add_meta(NATIONAL)
