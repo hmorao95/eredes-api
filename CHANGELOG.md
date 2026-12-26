@@ -41,6 +41,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A filter value of `None`, `NaN` or `pd.NA` keeps the records without a value in
   the field (`is null`). It matched nothing. A file made with one has no record in
   which that field is blank: fetch it again.
+- An `end` day written in another way than `2026-12-01` (`20261201`,
+  `2026/12/01`, `2026-12-1`) is kept, in Python and on the command line. It was
+  left out, so a 15-minute dataset lost its last day and a monthly one its whole
+  last month. **A file written by `to_file` with such an `end`** stops a day or a
+  month early: fetch it again.
+- `start` and `end` given as text are refused when they can be read in two ways:
+  `01/12/2026` was read as 12 January without a warning, while `13/12/2026` was
+  read as 13 December. They raise `ValueError` before any request. Spellings with
+  one reading still work: `13/12/2026`, `12/2026`, `1 December 2026`. **A file made
+  with a day written before its month** may cover other dates than meant: fetch it
+  again if both numbers are 12 or less.
+- A `start` after the `end` raises `ValueError` before any request. The portal
+  answered with no records, and `to_file` wrote them over an existing file of the
+  same name, with exit code 0 on the command line. `start` is compared with the
+  end of the period that `end` names, so `start="2026-03", end="2026"` is valid.
+  **A file written with exchanged dates holds only the header**: fetch it again.
 
 ## [0.1.0] - 2026-12-17
 

@@ -12,7 +12,6 @@ values put into ODSQL clauses and reads the answers.
 
 from __future__ import annotations
 
-import datetime as dt
 import re
 from itertools import starmap
 from typing import (
@@ -30,7 +29,6 @@ import pandas as pd
 from wrapkit import opendatasoft as ods
 from wrapkit.client import BaseClient
 from wrapkit.frames import as_polars as to_polars
-from wrapkit.frames import period_end, period_start
 from wrapkit.http import RateLimit, RetryPolicy
 from wrapkit.incremental import read_existing
 from wrapkit.io import write_frame
@@ -44,9 +42,11 @@ from eredes.exceptions import (
     EREDESHTTPError,
     QuotaExceededError,
 )
-from eredes.models import DatasetInfo, plain_text
+from eredes.models import DatasetInfo, _utc, plain_text
+from eredes.periods import bound_span
 
 if TYPE_CHECKING:
+    import datetime as dt
     from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
@@ -115,9 +115,6 @@ _AGGREGATE = re.compile(
     re.IGNORECASE,
 )
 
-# A day without a time: an end bound on it keeps the whole day.
-_DAY = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
-
 
 def _whole_number(value: object, name: str) -> int:
     """Check an argument that takes a whole number of zero or more.
@@ -138,48 +135,34 @@ def _whole_number(value: object, name: str) -> int:
     raise ValueError(msg)
 
 
-def _start_bound(value: dt.date | str) -> dt.date:
-    """Read the ``start`` bound: the first day, period or instant kept.
+def _bounds(
+    start: dt.date | str | None, end: dt.date | str | None
+) -> tuple[dt.date | None, dt.date | None]:
+    """Read ``start`` and ``end`` into the first instant kept and the first left out.
+
+    A day or a period is kept whole: as an end, ``2024-06-30`` and ``2024-06``
+    both stop before 2024-07-01. A date and time is the first instant left out.
 
     Args:
-        value: A ``date``, a ``datetime``, or text: a day (``2024-06-15``),
-            an instant (``2024-06-15T12:00``) or a period (``2024``,
-            ``2024-Q2``, ``2024-06``).
+        start: The first day, period or instant kept, or ``None``.
+        end: The last day or period kept, or the first instant left out, or
+            ``None`` (see :func:`eredes.periods.bound_span`).
 
     Returns:
-        A ``date`` for a bound at midnight without a time zone, else a
-        ``datetime``.
+        Both bounds, ``None`` where not given: a ``date`` for a midnight
+        without a time zone, else a ``datetime``.
 
     Raises:
-        ValueError: If the text is not a day, instant or period.
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_start
-    if not isinstance(value, str):
-        return value
-    return _plain(period_start(value))
-
-
-def _end_bound(value: dt.date | str) -> dt.date:
-    """Read the ``end`` bound and return the first day or instant left out.
-
-    A day or a period is kept whole: ``2024-06-30`` and ``2024-06`` both end
-    before 2024-07-01. A date and time is the first instant left out.
-
-    Args:
-        value: A ``date``, a ``datetime``, or text (see :func:`_start_bound`).
-
-    Returns:
-        The exclusive bound, as a ``date`` at midnight or a ``datetime``.
-
-    Raises:
-        ValueError: If the text is not a day, instant or period.
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_end
-    if isinstance(value, dt.datetime):
-        return value
-    if isinstance(value, dt.date):
-        return value + dt.timedelta(days=1)
-    if _DAY.match(value):
-        return dt.date.fromisoformat(value.strip()) + dt.timedelta(days=1)
-    return _plain(period_end(value))
+        ValueError: If a bound cannot be read, or ``start`` lies after ``end``.
+            No record could match, and a file written with none would replace
+            an earlier one.
+    """
+    low = None if start is None else _plain(bound_span(start)[0])
+    high = None if end is None else _plain(bound_span(end)[1])
+    if low is not None and high is not None and _utc(low) >= _utc(high):
+        msg = f"start ({start}) is after end ({end}); an end with a time is itself left out."
+        raise ValueError(msg)
+    return low, high
 
 
 def _plain(stamp: pd.Timestamp) -> dt.date:
@@ -487,9 +470,12 @@ class EREDESClient(BaseClient):
 
         Raises:
             ValueError: If a filter names a field the dataset lacks or has no
-                values, a bound cannot be read, or ``start`` or ``end`` is
-                given for a dataset without a date field.
+                values, a bound cannot be read, ``start`` lies after ``end``
+                (both before any request), or one of them is given for a
+                dataset without a date field.
         """
+        # Read first, so that a mistake in them costs no request.
+        low, high = _bounds(start, end)
         info = self.dataset(dataset)
         clauses = list(starmap(_condition, _selection(info, filters).items()))
         time_field = info.time_field
@@ -500,13 +486,7 @@ class EREDESClient(BaseClient):
                     "end do not apply."
                 )
                 raise ValueError(msg)
-            clauses.append(
-                ods.date_range(
-                    time_field.name,
-                    None if start is None else _start_bound(start),
-                    None if end is None else _end_bound(end),
-                )
-            )
+            clauses.append(ods.date_range(time_field.name, low, high))
         if where and where.strip():
             clauses.append(f"({where.strip()})")
         if order_by is None and group_by is None and time_field is not None:
@@ -583,9 +563,13 @@ class EREDESClient(BaseClient):
             start: The first day, period or instant kept, on the dataset's
                 date field: ``2024``, ``2024-Q2``, ``2024-06``,
                 ``2024-06-15``, ``2024-06-15T12:00``, or a ``date`` or
-                ``datetime``.
-            end: The last day or period kept (``2024-06`` keeps all of June);
-                a date and time is the first instant left out. Dates without a
+                ``datetime``. Other spellings work when they have one reading:
+                ``15/06/2024`` does, ``01/06/2024`` is refused.
+            end: The last day or period kept (``2024-06`` keeps all of June).
+                A date and time is the first instant left out, and so is a
+                ``datetime`` or ``Timestamp`` at midnight: with
+                ``pd.Timestamp("2024-06-01")`` 1 June is left out, with
+                ``"2024-06-01"`` or a ``date`` it is kept. Dates without a
                 time zone are read in UTC, as the portal stores them.
             where: An ODSQL condition of your own, added with AND (for
                 example ``total > 1500000``). It is sent as written: never

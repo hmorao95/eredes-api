@@ -372,6 +372,106 @@ def test_query_bad_bound(client):
         client.query(NATIONAL, start="soon")
 
 
+_DAYS = [
+    "2026-02-01",
+    "20260201",
+    "2026/02/01",
+    "2026.02.01",
+    "2026-2-1",
+    "1 February 2026",
+    "Feb 1, 2026",
+    dt.date(2026, 2, 1),
+]
+
+
+@pytest.mark.parametrize("day", _DAYS)
+@responses.activate
+def test_end_day_is_kept_in_any_spelling(client, day):
+    """The day an end names is kept however it is written, so its month is too."""
+    serve(MUNICIPAL, municipal_rows())
+    assert len(client.records(MUNICIPAL, end=day)) == 4
+    same = client.records(MUNICIPAL, start=day, end=day)
+    assert same["mes_int"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("day", _DAYS)
+@responses.activate
+def test_end_day_keeps_its_quarter_hours(client, day):
+    """All 96 quarter-hours of the last day are kept however it is written."""
+    serve(NATIONAL, national_rows(3 * 96, start="2026-01-31T00:00:00"))
+    assert len(client.records(NATIONAL, end=day)) == 2 * 96
+    assert len(client.records(NATIONAL, start=day, end=day)) == 96
+
+
+@responses.activate
+def test_end_at_midnight_leaves_the_day_out(client):
+    """A datetime at midnight is the first instant left out, as the docs say."""
+    serve(MUNICIPAL, municipal_rows())
+    for end in (pd.Timestamp("2026-02-01"), "2026-02-01T00:00", "2026-02-01T00:00Z"):
+        assert client.records(MUNICIPAL, end=end)["mes_int"].tolist() == [1, 1]
+
+
+@responses.activate
+def test_day_first_date_that_is_clear(client):
+    """31/01/2026 has one reading: it is read, and the whole day is kept."""
+    serve(MUNICIPAL, municipal_rows())
+    assert client.records(MUNICIPAL, end="31/01/2026")["mes_int"].tolist() == [1, 1]
+    assert client.records(MUNICIPAL, start="31/01/2026")["mes_int"].tolist() == [2, 2]
+    assert client.records(MUNICIPAL, start="02/2026")["mes_int"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("day", ["01/12/2026", "1-12-2026", "01.12.2026", "1/12/26"])
+@pytest.mark.parametrize("bound", ["start", "end"])
+@responses.activate
+def test_day_first_date_is_refused(client, bound, day):
+    """01/12/2026 has two readings: it is refused; nothing is asked of the portal."""
+    with pytest.raises(ValueError, match=f"Cannot parse period '{day}'"):
+        client.records(MUNICIPAL, **{bound: day})
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-02", "2026-01"),
+        ("2026", "2025"),
+        ("2026-02-02", "2026-02-01"),
+        ("2026-07", "2026-Q2"),
+        (dt.date(2026, 2, 2), dt.date(2026, 2, 1)),
+        ("2026-02-01T12:00", "2026-02-01T11:00"),
+        ("2026-02-01T12:00", "2026-02-01T12:00+01:00"),
+    ],
+)
+@pytest.mark.parametrize("name", ["out.csv", "out.parquet", "out.xlsx", "out.json"])
+@responses.activate
+def test_start_after_end_keeps_the_file(client, tmp_path, name, start, end):
+    """Exchanged dates are refused before any request, and no file is written."""
+    path = tmp_path / name
+    path.write_bytes(b"an earlier extract")
+    with pytest.raises(ValueError, match=r"start \(.*\) is after end \(.*\)"):
+        client.to_file(path, MUNICIPAL, start=start, end=end)
+    assert path.read_bytes() == b"an earlier extract"
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "months"),
+    [
+        ("2026-02", "2026", [2, 2]),
+        ("2026", "2026-01", [1, 1]),
+        ("2026-02-01", "2026-02-01", [2, 2]),
+        ("2026-02", "2026-Q1", [2, 2]),
+        ("2026-02-01T00:00+00:00", "2026-02-02T00:00", [2, 2]),
+        ("2027", None, []),
+    ],
+)
+@responses.activate
+def test_start_within_the_period_of_the_end(client, start, end, months):
+    """A start is compared with the end of the period that ``end`` names."""
+    serve(MUNICIPAL, municipal_rows())
+    assert client.records(MUNICIPAL, start=start, end=end)["mes_int"].tolist() == months
+
+
 @responses.activate
 def test_query_without_date_field(client):
     """Bounds need a date field; ordering is left to the portal."""
