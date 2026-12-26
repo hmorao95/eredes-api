@@ -5,9 +5,12 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
+
+if TYPE_CHECKING:
+    import datetime as dt
 
 __all__ = ["DatasetInfo", "Field", "plain_text"]
 
@@ -24,35 +27,36 @@ _SPACES = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES = re.compile(r"\n\s*\n+")
 
 
-def plain_text(markup: str | None) -> str:
+def plain_text(markup: str | float | None) -> str:
     """Turn a description written in HTML into plain text.
 
     Paragraph and line breaks become new lines, other tags are dropped and
     entities (``&amp;``) are decoded.
 
     Args:
-        markup: The HTML, or ``None``.
+        markup: The HTML, or ``None`` or ``NaN`` (a missing text in a pandas
+            column) for none.
 
     Returns:
         The text, with runs of spaces and blank lines collapsed.
     """
-    if not markup:
+    if not isinstance(markup, str):
         return ""
     text = html.unescape(_TAG.sub("", _BREAK.sub("\n", markup)))
     lines = (_SPACES.sub(" ", line).strip() for line in text.split("\n"))
     return _BLANK_LINES.sub("\n", "\n".join(lines)).strip()
 
 
-def _utc(text: str) -> pd.Timestamp:
+def _utc(when: str | dt.date) -> pd.Timestamp:
     """Read a timestamp as UTC (a timestamp without an offset is taken as UTC).
 
     Args:
-        text: An ISO 8601 timestamp.
+        when: An ISO 8601 timestamp, a ``date`` or a ``datetime``.
 
     Returns:
         The timestamp in UTC.
     """
-    stamp = pd.Timestamp(text)
+    stamp = pd.Timestamp(when)
     return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
 
 

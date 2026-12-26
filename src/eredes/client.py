@@ -12,18 +12,28 @@ values put into ODSQL clauses and reads the answers.
 
 from __future__ import annotations
 
-import datetime as dt
+import logging
 import re
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Unpack, overload, override
+from itertools import starmap
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Unpack,
+    cast,
+    overload,
+    override,
+)
 
 import pandas as pd
+import requests
 from wrapkit import opendatasoft as ods
 from wrapkit.client import BaseClient
 from wrapkit.frames import as_polars as to_polars
-from wrapkit.frames import period_end, period_start
 from wrapkit.http import RateLimit, RetryPolicy
 from wrapkit.incremental import read_existing
-from wrapkit.io import write_frame
+from wrapkit.io import frame_format
 from wrapkit.log import package_logger
 
 from eredes.datasets import FORECASTS, resolve
@@ -34,15 +44,19 @@ from eredes.exceptions import (
     EREDESHTTPError,
     QuotaExceededError,
 )
-from eredes.models import DatasetInfo, plain_text
+from eredes.files import check_target, write_file
+from eredes.models import DatasetInfo, _utc, plain_text
+from eredes.periods import bound_span
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    import datetime as dt
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     import polars as pl
-    import requests
     from wrapkit.client import ClientOptions
+
+    from eredes.models import Field
 
 __all__ = [
     "DEFAULT_LOOKBACK_DAYS",
@@ -74,6 +88,10 @@ DEFAULT_MAX_RECORDS = 250_000
 #: bills are corrected).
 DEFAULT_LOOKBACK_DAYS = 31
 
+# ``update_csv`` warns before it fetches more earlier records than this again:
+# as JSON, 50,000 records are some tens of megabytes.
+_LARGE_FILL = 50_000
+
 # Names the portal in error messages.
 _SOURCE = "the E-REDES portal"
 
@@ -99,14 +117,14 @@ _EMPTY_DTYPES = {
     "boolean": "boolean",
 }
 
+# Tells days, codes and figures kept as text from names.
+_DIGIT = re.compile(r"\d")
+
 # An ODSQL aggregate function call, as in ``count(*)`` or ``sum(total)``.
 _AGGREGATE = re.compile(
     r"\b(?:count|sum|avg|min|max|median|percentile|envelope|bbox)\s*\(",
     re.IGNORECASE,
 )
-
-# A day without a time: an end bound on it keeps the whole day.
-_DAY = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
 
 
 def _whole_number(value: object, name: str) -> int:
@@ -128,48 +146,34 @@ def _whole_number(value: object, name: str) -> int:
     raise ValueError(msg)
 
 
-def _start_bound(value: dt.date | str) -> dt.date:
-    """Read the ``start`` bound: the first day, period or instant kept.
+def _bounds(
+    start: dt.date | str | None, end: dt.date | str | None
+) -> tuple[dt.date | None, dt.date | None]:
+    """Read ``start`` and ``end`` into the first instant kept and the first left out.
+
+    A day or a period is kept whole: as an end, ``2024-06-30`` and ``2024-06``
+    both stop before 2024-07-01. A date and time is the first instant left out.
 
     Args:
-        value: A ``date``, a ``datetime``, or text: a day (``2024-06-15``),
-            an instant (``2024-06-15T12:00``) or a period (``2024``,
-            ``2024-Q2``, ``2024-06``).
+        start: The first day, period or instant kept, or ``None``.
+        end: The last day or period kept, or the first instant left out, or
+            ``None`` (see :func:`eredes.periods.bound_span`).
 
     Returns:
-        A ``date`` for a bound at midnight without a time zone, else a
-        ``datetime``.
+        Both bounds, ``None`` where not given: a ``date`` for a midnight
+        without a time zone, else a ``datetime``.
 
     Raises:
-        ValueError: If the text is not a day, instant or period.
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_start
-    if not isinstance(value, str):
-        return value
-    return _plain(period_start(value))
-
-
-def _end_bound(value: dt.date | str) -> dt.date:
-    """Read the ``end`` bound and return the first day or instant left out.
-
-    A day or a period is kept whole: ``2024-06-30`` and ``2024-06`` both end
-    before 2024-07-01. A date and time is the first instant left out.
-
-    Args:
-        value: A ``date``, a ``datetime``, or text (see :func:`_start_bound`).
-
-    Returns:
-        The exclusive bound, as a ``date`` at midnight or a ``datetime``.
-
-    Raises:
-        ValueError: If the text is not a day, instant or period.
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's period_end
-    if isinstance(value, dt.datetime):
-        return value
-    if isinstance(value, dt.date):
-        return value + dt.timedelta(days=1)
-    if _DAY.match(value):
-        return dt.date.fromisoformat(value.strip()) + dt.timedelta(days=1)
-    return _plain(period_end(value))
+        ValueError: If a bound cannot be read, or ``start`` lies after ``end``.
+            No record could match, and a file written with none would replace
+            an earlier one.
+    """
+    low = None if start is None else _plain(bound_span(start)[0])
+    high = None if end is None else _plain(bound_span(end)[1])
+    if low is not None and high is not None and _utc(low) >= _utc(high):
+        msg = f"start ({start}) is after end ({end}); an end with a time is itself left out."
+        raise ValueError(msg)
+    return low, high
 
 
 def _plain(stamp: pd.Timestamp) -> dt.date:
@@ -186,31 +190,67 @@ def _plain(stamp: pd.Timestamp) -> dt.date:
     return stamp
 
 
-def _condition(name: str, kind: str, values: object) -> str:
+def _selection(
+    info: DatasetInfo, filters: Mapping[str, object] | None
+) -> dict[str, list[object]]:
+    """Read ``filters`` into one list of values per field.
+
+    Any collection counts as a list: a tuple, a set, an iterator, an array or
+    a pandas column. Reading the result again changes nothing.
+
+    Args:
+        info: The dataset's description.
+        filters: Field name to one value or a collection of them, or ``None``.
+
+    Returns:
+        Field name to its values, a missing one (``None``, ``NaN``) as
+        ``None``. Values of a text field become text, so the code ``1``
+        matches ``"1"`` and not the number.
+
+    Raises:
+        ValueError: If the dataset lacks a field, or a collection is empty.
+    """
+    selection: dict[str, list[object]] = {}
+    for name, values in (filters or {}).items():
+        text = info.field(name).type == "text"
+        items: list[Any] = (
+            list(cast("Iterable[object]", values))
+            if pd.api.types.is_list_like(values)
+            else [values]
+        )
+        if not items:
+            msg = f"The filter on {name!r} has no values."
+            raise ValueError(msg)
+        missing = [pd.api.types.is_scalar(v) and pd.isna(v) for v in items]
+        selection[name] = [
+            None if gone else str(v) if text else v
+            for v, gone in zip(items, missing, strict=True)
+        ]
+    return selection
+
+
+def _condition(name: str, values: list[object]) -> str:
     r"""Return the ``where`` condition that keeps some values of a field.
 
     Args:
         name: The field's name.
-        kind: The field's type; values of a text field are sent as text, so
-            the code ``1`` matches ``"1"`` and not the number.
-        values: One value, or a list or tuple of them.
+        values: The values, from :func:`_selection`; ``None`` keeps the
+            records without a value (``= null`` would match none).
 
     Returns:
-        ``\`field\` = value``, or ``\`field\` IN (value, ...)``.
-
-    Raises:
-        ValueError: If the list is empty.
+        ``\`field\` = value``, ``\`field\` IN (value, ...)`` or
+        ``\`field\` is null``, or two of them joined by OR, in parentheses.
     """
-    items = list(values) if isinstance(values, (list, tuple, set)) else [values]
-    if not items:
-        msg = f"The filter on {name!r} has no values."
-        raise ValueError(msg)
-    if kind == "text":
-        items = [v if v is None else str(v) for v in items]
-    literals = [ods.literal(v) for v in items]
+    # Each value once: a whole column may be given.
+    literals = list(dict.fromkeys(ods.literal(v) for v in values if v is not None))
+    parts = []
     if len(literals) == 1:
-        return f"{ods.field(name)} = {literals[0]}"
-    return f"{ods.field(name)} IN ({', '.join(literals)})"
+        parts.append(f"{ods.field(name)} = {literals[0]}")
+    elif literals:
+        parts.append(f"{ods.field(name)} IN ({', '.join(literals)})")
+    if any(v is None for v in values):
+        parts.append(f"{ods.field(name)} is null")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
 
 
 class EREDESClient(BaseClient):
@@ -441,14 +481,14 @@ class EREDESClient(BaseClient):
 
         Raises:
             ValueError: If a filter names a field the dataset lacks or has no
-                values, a bound cannot be read, or ``start`` or ``end`` is
-                given for a dataset without a date field.
+                values, a bound cannot be read, ``start`` lies after ``end``
+                (both before any request), or one of them is given for a
+                dataset without a date field.
         """
+        # Read first, so that a mistake in them costs no request.
+        low, high = _bounds(start, end)
         info = self.dataset(dataset)
-        clauses = [
-            _condition(name, info.field(name).type, values)
-            for name, values in (filters or {}).items()
-        ]
+        clauses = list(starmap(_condition, _selection(info, filters).items()))
         time_field = info.time_field
         if start is not None or end is not None:
             if time_field is None:
@@ -457,13 +497,7 @@ class EREDESClient(BaseClient):
                     "end do not apply."
                 )
                 raise ValueError(msg)
-            clauses.append(
-                ods.date_range(
-                    time_field.name,
-                    None if start is None else _start_bound(start),
-                    None if end is None else _end_bound(end),
-                )
-            )
+            clauses.append(ods.date_range(time_field.name, low, high))
         if where and where.strip():
             clauses.append(f"({where.strip()})")
         if order_by is None and group_by is None and time_field is not None:
@@ -533,15 +567,20 @@ class EREDESClient(BaseClient):
             dataset: A dataset id or short name.
             filters: Field name to the value, or list of values, to keep:
                 ``{"concelho": ["Lisboa", "Porto"], "nivel_de_tensao":
-                "Baixa Tensão"}``. Values are compared exactly (case and
-                accents count); see the values with ``group_by`` or a small
-                ``limit``.
+                "Baixa Tensão"}``. An array or a pandas column counts as a
+                list, and ``None`` keeps the records without a value. Values
+                are compared exactly (case and accents count); see the values
+                with ``group_by`` or a small ``limit``.
             start: The first day, period or instant kept, on the dataset's
                 date field: ``2024``, ``2024-Q2``, ``2024-06``,
                 ``2024-06-15``, ``2024-06-15T12:00``, or a ``date`` or
-                ``datetime``.
-            end: The last day or period kept (``2024-06`` keeps all of June);
-                a date and time is the first instant left out. Dates without a
+                ``datetime``. Other spellings work when they have one reading:
+                ``15/06/2024`` does, ``01/06/2024`` is refused.
+            end: The last day or period kept (``2024-06`` keeps all of June).
+                A date and time is the first instant left out, and so is a
+                ``datetime`` or ``Timestamp`` at midnight: with
+                ``pd.Timestamp("2024-06-01")`` 1 June is left out, with
+                ``"2024-06-01"`` or a ``date`` it is kept. Dates without a
                 time zone are read in UTC, as the portal stores them.
             where: An ODSQL condition of your own, added with AND (for
                 example ``total > 1500000``). It is sent as written: never
@@ -556,9 +595,10 @@ class EREDESClient(BaseClient):
                 first, by default.
             limit: The most records to return; all by default.
             max_records: Refuse (``ValueError``) a request that matches more
-                records than this and has no ``limit``, before downloading
-                them; ``None`` lifts the guard. With a ``group_by`` it counts
-                groups, and at most ``max_records + 1`` are downloaded.
+                records than this and has no ``limit``, after the first
+                request (at most 100 records) and before the export; ``None``
+                lifts the guard. With a ``group_by`` it counts groups, and the
+                export asks for at most ``max_records + 1``.
             as_polars: Return a polars frame (needs the ``polars`` extra).
 
         Returns:
@@ -587,17 +627,19 @@ class EREDESClient(BaseClient):
             limit = _whole_number(limit, "limit")
         if max_records is not None:
             max_records = _whole_number(max_records, "max_records")
-        types = info.types
-        url = ods.records_url(self.base_url, info.dataset_id)
         page = ods.MAX_LIMIT if limit is None else min(limit, ods.MAX_LIMIT)
         # An aggregate without group_by comes back repeated once per matching
         # record, so one row is the whole answer.
         summary = group_by is None and bool(select and _AGGREGATE.search(select))
         if summary:
             page = min(page, 1)
-        data = self._get(url, ods.records_params(query, limit=page), info.dataset_id)
+        data = self._get(
+            ods.records_url(self.base_url, info.dataset_id),
+            ods.records_params(query, limit=page),
+            info.dataset_id,
+        )
         total, frame = ods.parse_records(
-            data, types=types, source=_SOURCE, error=EREDESError
+            data, types=info.types, source=_SOURCE, error=EREDESError
         )
         grouped = group_by is not None
         if grouped:
@@ -607,10 +649,14 @@ class EREDESClient(BaseClient):
         else:
             wanted = total if limit is None else min(limit, total)
             more = not summary and wanted > len(frame)
+        guard = max_records if limit is None else None
+        # Where more groups may follow, the export counts them.
+        if guard is not None and not summary and not (grouped and more):
+            count = len(frame) if grouped else total
+            if count > guard:
+                unit = "groups" if grouped else "records"
+                raise ValueError(_too_many(f"{count} {unit}", info.dataset_id, guard))
         if more:
-            guard = max_records if limit is None else None
-            if guard is not None and not grouped and total > guard:
-                raise ValueError(_too_many(f"{total} records", info.dataset_id, guard))
             frame = self._export(info, query, limit=limit, guard=guard)
         frame = _shaped(frame.iloc[:limit], info, select or group_by)
         return to_polars(frame, self.distribution) if as_polars else frame
@@ -672,7 +718,8 @@ class EREDESClient(BaseClient):
         there without their offset.
 
         Args:
-            output: The file to write; its folder must exist.
+            output: The file to write; its folder must exist. An earlier file
+                of that name stays as it was until the new one is complete.
             dataset: A dataset id or short name.
             filters: See :meth:`records`.
             **options: Any other keyword option of :meth:`records` (not
@@ -681,8 +728,9 @@ class EREDESClient(BaseClient):
         Returns:
             The number of records written.
         """
+        check_target(output)
         frame = self.records(dataset, filters, **options, as_polars=False)
-        write_frame(frame, output)
+        write_file(frame, output)
         return len(frame)
 
     def update_csv(
@@ -699,7 +747,16 @@ class EREDESClient(BaseClient):
         existing one is read, the records from ``lookback_days`` before its
         last date onwards are fetched again, and they replace the stored ones
         from that date: new records are added, revised ones corrected and
-        withdrawn ones dropped. Pass the same ``filters`` each time.
+        withdrawn ones dropped.
+
+        A small request then counts the portal's earlier records month by
+        month. Where the portal has more than the file, because ``filters`` ask
+        for a value that is new to the file, or the portal has added a place
+        with its past months or a late record, every matching record of those
+        months is fetched, and no others. Nothing before the file's first date
+        is added. A field that the portal has added since is filled in the same
+        way, in every month. Records of values no longer asked for stay in the
+        file up to the look-back, so pass the same ``filters`` each time.
 
         A dataset that ends in forecasts (:data:`eredes.datasets.FORECASTS`:
         ``consumption-forecast``) is fetched whole on every run, whatever
@@ -708,53 +765,296 @@ class EREDESClient(BaseClient):
         kept.
 
         Args:
-            path: The CSV file.
+            path: The CSV file, one for each dataset.
             dataset: A dataset id or short name; it must have a date field.
             filters: See :meth:`records`.
             lookback_days: Days before the last stored date fetched again (not
-                used for a dataset that ends in forecasts).
+                used for a dataset that ends in forecasts). A date in the
+                future does not count as the last one.
 
         Returns:
-            The number of records fetched (0 when nothing matched).
+            The number of records fetched. It is 0 when nothing matches yet and
+            the file is new or holds no records. It is 0 too, with a warning in
+            the log and the file left as it was, when the portal has withdrawn
+            the file's last records but still has earlier ones, and when nothing
+            of a dataset that ends in forecasts matches.
 
         Raises:
             ValueError: If the dataset has no date field, ``lookback_days``
-                is negative, or the file lacks the date field's column.
+                is negative, the file's name is that of another format, the
+                file has columns that are not fields of the dataset, or no
+                record matches at all although the file holds some (a mistake
+                in ``filters``, most often). The file is left as it was.
         """
         days = _whole_number(lookback_days, "lookback_days")
+        if frame_format(path) != "csv":
+            msg = (
+                f"update_csv keeps CSV files only, and {path} names another format: "
+                "use a .csv name, or write the file with to_file."
+            )
+            raise ValueError(msg)
+        check_target(path)
         info = self.dataset(dataset)
         time_field = info.time_field
         if time_field is None:
             msg = f"Dataset {info.dataset_id} has no date field to update by."
             raise ValueError(msg)
-        empty = _shaped(pd.DataFrame(), info, None)
-        text = [f.name for f in info.fields if f.type == "text"]
-        values = [f.name for f in info.value_fields]
-        stored = read_existing(path, empty, values, text_cols=text)
+        selection = _selection(info, filters)
+        stored = read_existing(
+            path,
+            _shaped(pd.DataFrame(), info, None),
+            [f.name for f in info.value_fields],
+            text_cols=[f.name for f in info.fields if f.type == "text"],
+        )
         if stored.empty:
-            fresh = self._fetch_all(info.dataset_id, filters, None)
-            write_frame(fresh, path)
+            fresh = self._fetch_all(info.dataset_id, selection, None)
+            write_file(fresh, path)
             return len(fresh)
         if time_field.name not in stored.columns:
             msg = f"{path} has no {time_field.name!r} column: is it {info.dataset_id}?"
             raise ValueError(msg)
         stored = _typed(stored, info)
         when = stored[time_field.name]
-        cutoff = when.max() - pd.Timedelta(days=days)
-        if info.dataset_id in FORECASTS:
-            # The last date is a forecast, months after the last measurement, so
-            # it does not tell which records have changed: read them all again.
-            # Stored records from before the portal's first one are kept.
-            fresh = self._fetch_all(info.dataset_id, filters, None)
-            if fresh.empty:
+        # The last date of these is a forecast, months after the last measurement,
+        # so it does not tell which records have changed: read them all again.
+        whole = info.dataset_id in FORECASTS
+        cutoff = _last_date(when) - pd.Timedelta(days=days)
+        fresh = self._fetch_all(info.dataset_id, selection, None if whole else cutoff)
+        _check_columns(path, stored, fresh, info)
+        if fresh.empty:
+            since = "" if whole else f" since {cutoff:%Y-%m-%d}"
+            held = len(stored) if whole else (when >= cutoff).sum()
+            msg = (
+                f"{info.dataset_id} has no record{since} that matches, but {path} "
+                f"holds {held}; it was left as it was. "
+            )
+            # One more small request tells records that the portal has withdrawn
+            # (earlier ones still match) from a misspelt filter (none does).
+            if not whole and len(
+                self.records(info.dataset_id, selection, end=cutoff, limit=1)
+            ):
+                msg += (
+                    "The portal has earlier ones that match: it has withdrawn these, "
+                    "or the filters are not the ones of this file. They stay in the "
+                    "file until newer ones come."
+                )
+                self.logger.warning(msg)
                 return 0
-            cutoff = fresh[time_field.name].min()
+            msg += (
+                "Check the filters (values are compared exactly). If the portal has "
+                "renamed or withdrawn these records, keep this file and start another."
+            )
+            if whole:
+                self.logger.warning(msg)
+                return 0
+            raise ValueError(msg)
+        filled = fresh.iloc[:0]
+        if whole:
+            # Stored records from before the portal's first one are kept.
+            kept = stored.loc[(when < fresh[time_field.name].min()).to_numpy()]
         else:
-            fresh = self._fetch_all(info.dataset_id, filters, cutoff)
-        kept = stored.loc[(when < cutoff).to_numpy()]
-        merged = pd.concat([kept, fresh], ignore_index=True) if len(kept) else fresh
-        write_frame(merged.reset_index(drop=True), path)
-        return len(fresh)
+            kept, filled = self._complete(path, info, selection, stored, fresh, cutoff)
+        merged = pd.concat(
+            [part for part in (kept, filled, fresh) if len(part)], ignore_index=True
+        )
+        if len(filled):
+            # The rows kept lie between the ones filled in.
+            merged = merged.sort_values(
+                time_field.name, kind="stable", ignore_index=True
+            )
+        write_file(merged, path)
+        return len(filled) + len(fresh)
+
+    def _complete(
+        self,
+        path: str | Path,
+        info: DatasetInfo,
+        filters: Mapping[str, list[object]],
+        stored: pd.DataFrame,
+        fresh: pd.DataFrame,
+        cutoff: pd.Timestamp,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Fetch the earlier records that the portal has and a file lacks.
+
+        The records are counted month by month, and only the months in which
+        the file has too few are fetched: a late record, or one that the portal
+        counts and does not send, never costs the whole history again. If the
+        file lacks a field of the dataset, every month is fetched.
+
+        Args:
+            path: The file, for the messages.
+            info: The dataset's description (with a date field).
+            filters: The filters, from :func:`_selection`.
+            stored: The file's records.
+            fresh: The records just fetched, from ``cutoff`` on.
+            cutoff: The first instant of the look-back.
+
+        Returns:
+            The records from before ``cutoff`` that stay, and the ones fetched.
+
+        Raises:
+            EREDESError: If the portal does not count the records of a file
+                that lacks a field. Otherwise the log says so and the next
+                update counts them.
+            RequestException: If the connection fails, in the same case.
+        """
+        name = cast("Field", info.time_field).name
+        early = (stored[name] < cutoff).to_numpy()
+        kept = stored.loc[early]
+        if kept.empty:
+            return kept, fresh.iloc[:0]
+        added = [n for n in info.field_names if n not in stored.columns]
+        asked = _asked_for(kept, info, filters)
+        # Where this reading of the filters differs from the portal's, take every
+        # stored record as asked for: else its month would be fetched each time.
+        if not _asked_for(_as_stored(fresh, info), info, filters).all():
+            asked[:] = True
+        try:
+            counts = self._count_by_month(info, filters, kept[name].min(), cutoff)
+        except (EREDESError, requests.RequestException) as exc:
+            if added:
+                raise
+            self.logger.warning(
+                "The records of %s before %s were not counted (%s). If the update "
+                "has brought new places or codes into %s, they begin there; the next "
+                "update counts again.",
+                info.dataset_id,
+                f"{cutoff:%Y-%m-%d}",
+                exc,
+                path,
+            )
+            return kept, fresh.iloc[:0]
+        months = kept[name].dt.tz_localize(None).dt.to_period("M")
+        held = months[asked].value_counts().reindex(counts.index, fill_value=0)
+        # A new name for an old place leaves the numbers of records as they were.
+        # Where the file has more, the portal drops old records, and names come
+        # and go with them.
+        if 0 < (counts == held).sum() == (counts <= held).sum() and (
+            renamed := _new_names(info, kept.loc[asked], stored.loc[~early], fresh)
+        ):
+            self.logger.warning(
+                "%s: the portal no longer sends some names and sends others that are "
+                "new to the file (%s). If it has renamed them in its earlier records "
+                "too, delete the file and run again: before %s the file keeps the old "
+                "names.",
+                path,
+                renamed,
+                f"{cutoff:%Y-%m-%d}",
+            )
+        short = pd.PeriodIndex(counts.index[(counts > held) | bool(added)])
+        if short.empty:
+            return kept, fresh.iloc[:0]
+        wanted = int(counts[short].sum())
+        self.logger.log(
+            logging.WARNING if added or wanted > _LARGE_FILL else logging.INFO,
+            "%s lacks %s before %s: fetching the %d records of %d months again",
+            path,
+            f"the fields {added}" if added else "records",
+            f"{cutoff:%Y-%m-%d}",
+            wanted,
+            len(short),
+        )
+        found = self._fetch_months(info, filters, short, kept[name].min(), cutoff)
+        if len(found) < wanted:
+            self.logger.warning(
+                "The portal counts %d records of %s in these months and sent %d; the "
+                "next update asks for them again.",
+                wanted,
+                info.dataset_id,
+                len(found),
+            )
+        # Of a month that the portal has begun to drop, the earlier days stay.
+        again = asked & months.isin(short) & (kept[name] >= found[name].min())
+        return kept.loc[~again], found
+
+    def _count_by_month(
+        self,
+        info: DatasetInfo,
+        filters: Mapping[str, object],
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+    ) -> pd.Series:
+        """Count the portal's records in each month, for ``update_csv``.
+
+        Args:
+            info: The dataset's description (with a date field).
+            filters: See :meth:`records`.
+            start: The first instant counted.
+            end: The first instant left out.
+
+        Returns:
+            The number of matching records by month (UTC), oldest first.
+
+        Raises:
+            EREDESError: If the portal does not answer with these counts.
+        """
+        name = ods.field(cast("Field", info.time_field).name)
+        rows = self.records(
+            info.dataset_id,
+            filters,
+            start=start,
+            end=end,
+            select="count(*) as records",
+            group_by=f"year({name}) as on_year, month({name}) as on_month",
+            max_records=None,
+        )
+        if rows.empty:
+            return pd.Series(dtype="int64", index=pd.PeriodIndex([], freq="M"))
+        counts = rows.reindex(columns=["on_year", "on_month", "records"])
+        counts = counts.apply(pd.to_numeric, errors="coerce")
+        if counts.isna().to_numpy().any():
+            msg = f"{_SOURCE} sent no counts by month, but {rows.iloc[0].to_dict()}"
+            raise EREDESError(msg)
+        months = pd.PeriodIndex(
+            [
+                pd.Period(year=int(year), month=int(month), freq="M")
+                for year, month in zip(
+                    counts["on_year"], counts["on_month"], strict=True
+                )
+            ]
+        )
+        return pd.Series(counts["records"].to_numpy(), index=months).sort_index()
+
+    def _fetch_months(
+        self,
+        info: DatasetInfo,
+        filters: Mapping[str, object],
+        months: pd.PeriodIndex,
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+    ) -> pd.DataFrame:
+        """Fetch every matching record of some months, for ``update_csv``.
+
+        Args:
+            info: The dataset's description (with a date field).
+            filters: See :meth:`records`.
+            months: The months (UTC), oldest first. Those that follow each other
+                are asked for together.
+            start: The first instant kept, in the first month or before it.
+            end: The first instant left out, in the last month or after it.
+
+        Returns:
+            The records (a pandas frame).
+        """
+        spans: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+        for month in months:
+            first, after = month.start_time, (month + 1).start_time
+            if spans and spans[-1][1] == first:
+                first = spans.pop()[0]
+            spans.append((first, after))
+        # The portal reads a time without a zone in UTC.
+        start, end = start.tz_localize(None), end.tz_localize(None)
+        frames = [
+            self.records(
+                info.dataset_id,
+                filters,
+                start=max(first, start),
+                end=min(after, end),
+                max_records=None,
+            )
+            for first, after in spans
+        ]
+        return pd.concat(frames, ignore_index=True)
 
     def _fetch_all(
         self,
@@ -796,6 +1096,134 @@ def _too_many(count: str, dataset_id: str, max_records: int) -> str:
         f"max_records={max_records}. Narrow the request (filters, start, end), "
         "set a limit, or raise max_records (None lifts the guard)."
     )
+
+
+def _check_columns(
+    path: str | Path, stored: pd.DataFrame, fresh: pd.DataFrame, info: DatasetInfo
+) -> None:
+    """Refuse to update a file that has columns the dataset does not.
+
+    A field that the file lacks is no reason to refuse: the portal may have
+    added it, and the update fills it in.
+
+    Args:
+        path: The file, for the message.
+        stored: Its records.
+        fresh: Records of the dataset, with a column for every field.
+        info: The dataset's description.
+
+    Raises:
+        ValueError: If the file has another column.
+    """
+    other = [name for name in stored.columns if name not in fresh.columns]
+    if other:
+        msg = (
+            f"{path} has the columns {other}, which are not fields of "
+            f"{info.dataset_id}; it was left as it was. If it holds another dataset, "
+            "use another file: one for each dataset. If the portal has renamed or "
+            "removed these fields, or you added the columns, take them out of the "
+            "file, or delete it, and run again."
+        )
+        raise ValueError(msg)
+
+
+def _asked_for(
+    stored: pd.DataFrame, info: DatasetInfo, selection: Mapping[str, list[object]]
+) -> pd.Series:
+    """Say which stored records the filters of an update ask for.
+
+    Args:
+        stored: The records.
+        info: The dataset's description.
+        selection: The filters, from :func:`_selection`.
+
+    Returns:
+        ``True`` for each record whose texts and numbers are among the values
+        asked for. A filter on a field of another type, or on one that the
+        records lack, is not applied.
+    """
+    asked = pd.Series(data=True, index=stored.index)
+    for name, values in selection.items():
+        item = info.field(name)
+        # A CSV holds an empty text and a missing value alike, as a blank.
+        given = pd.Series([v for v in values if v not in {None, ""}], dtype=object)
+        if item.numeric:
+            given = pd.to_numeric(given, errors="coerce")
+        elif item.type != "text":
+            continue
+        if name not in stored.columns:
+            continue
+        found = stored[name].isin(given.tolist())
+        if len(given) < len(values):
+            found |= stored[name].isna()
+        asked &= found
+    return asked
+
+
+def _last_date(when: pd.Series) -> pd.Timestamp:
+    """Return the date from which the look-back of an update is counted.
+
+    Args:
+        when: The dates of the stored records.
+
+    Returns:
+        The last one that is not in the future: a record dated years ahead by
+        mistake must not keep later updates from reading anything else. The last
+        one of all when every date is in the future.
+    """
+    now = pd.Timestamp.now(tz="UTC")
+    past = when[when <= (now if when.dt.tz else now.tz_localize(None))]
+    last: pd.Timestamp = (when if past.empty else past).max()
+    return last
+
+
+def _new_names(
+    info: DatasetInfo, kept: pd.DataFrame, recent: pd.DataFrame, fresh: pd.DataFrame
+) -> str:
+    """Look for names in a file that the portal seems to have replaced by others.
+
+    Args:
+        info: The dataset's description.
+        kept: The file's records from before the look-back.
+        recent: The file's records from the look-back on.
+        fresh: The portal's, which take their place.
+
+    Returns:
+        The text fields in which a name of both parts of the file is gone while
+        another is new, with these names; empty if there are none. Texts with
+        digits (days, codes, figures) are not taken for names.
+    """
+    found = []
+    for name in (f.name for f in info.fields if f.type == "text"):
+        if name not in kept.columns:
+            continue
+        old, last, now = (
+            {
+                t
+                for t in part[name].dropna().astype(str).unique()
+                if not _DIGIT.search(t)
+            }
+            for part in (kept, recent, fresh)
+        )
+        gone, new = sorted((old & last) - now), sorted(now - old - last - {""})
+        if gone and new:
+            found.append(f"{name}: {', '.join(gone[:5])} / {', '.join(new[:5])}")
+    return "; ".join(found)
+
+
+def _as_stored(frame: pd.DataFrame, info: DatasetInfo) -> pd.DataFrame:
+    """Give fetched records the texts that a CSV of them would hold.
+
+    Args:
+        frame: The records.
+        info: The dataset's description.
+
+    Returns:
+        A copy with every text field as text: a list of values, which the portal
+        finds by each of them, becomes one text.
+    """
+    texts = [f.name for f in info.fields if f.type == "text"]
+    return read_existing(frame, frame, text_cols=texts)
 
 
 def _joined(value: object) -> str | None:

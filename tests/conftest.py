@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+from collections import Counter
+from functools import cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
+import pandas as pd
 import pytest
 import responses
 from wrapkit.testing import cli_logger_fixture
@@ -171,6 +175,11 @@ def add_export(dataset_id: str, rows: list[dict[str, Any]]) -> None:
     add(f"catalog/datasets/{dataset_id}/exports/json", rows)
 
 
+def add_counts(dataset_id: str, name: str, rows: list[dict[str, Any]]) -> None:
+    """Register the answer to the count by month that ``update_csv`` asks for."""
+    add_records(dataset_id, _by_month(rows, name))
+
+
 def add_groups(dataset_id: str, rows: list[dict[str, Any]]) -> None:
     """Register the answers to a grouped query, from the records and the export.
 
@@ -195,6 +204,90 @@ def add_groups(dataset_id: str, rows: list[dict[str, Any]]) -> None:
         callback=lambda r: (200, {}, json.dumps(cut(r))),
         content_type="application/json",
     )
+
+
+def serve(dataset_id: str, rows: list[dict[str, Any]]) -> None:
+    """Register a dataset whose records are filtered as the portal filters them.
+
+    The description, the records and the export answer any number of requests;
+    ``where`` holds the conditions the client writes itself, and a ``group_by``
+    is the count by month of ``update_csv``.
+    """
+
+    def kept(request: Any) -> tuple[list[dict[str, Any]], int]:
+        sent = parse_qs(urlsplit(str(request.url)).query)
+        found = [r for r in rows if all(_holds(r, w) for w in sent.get("where", []))]
+        limit = int(sent["limit"][0]) if "limit" in sent else None
+        if "group_by" in sent:
+            count = re.fullmatch(
+                r"year\(`(\w+)`\) as on_year, month\(`\1`\) as on_month",
+                sent["group_by"][0],
+            )
+            assert count is not None
+            assert sent["select"] == ["count(*) as records"]
+            groups = _by_month(found, count[1])[:limit]
+            return groups, len(groups)
+        return found[:limit], len(found)
+
+    add_meta(dataset_id)
+    root = f"{BASE}/catalog/datasets/{dataset_id}"
+    responses.add_callback(
+        responses.GET,
+        f"{root}/records",
+        callback=lambda r: (200, {}, json.dumps(page(*kept(r)))),
+        content_type="application/json",
+    )
+    responses.add_callback(
+        responses.GET,
+        f"{root}/exports/json",
+        callback=lambda r: (200, {}, json.dumps(kept(r)[0])),
+        content_type="application/json",
+    )
+
+
+@cache
+def _instant(text: str) -> dt.datetime:
+    """Read a date or time as the portal does: in UTC if it has no time zone."""
+    return pd.to_datetime(text, utc=True).to_pydatetime()
+
+
+def _by_month(rows: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    """Count records by the month of their date, in UTC."""
+    dates = [_instant(row[name]) for row in rows]
+    counts = Counter((date.year, date.month) for date in dates)
+    return [
+        {"on_year": year, "on_month": month, "records": counts[year, month]}
+        for year, month in sorted(counts)
+    ]
+
+
+def _holds(row: dict[str, Any], clause: str) -> bool:
+    """Say whether a record meets a condition the client writes.
+
+    That is a comparison, or some joined by AND or by OR in parentheses.
+    """
+    either = " OR `" in clause
+    clause = clause[1:-1] if clause.startswith("(") else clause
+    parts = re.split(r" (?:AND|OR) (?=`)", clause)
+    return (any if either else all)(_compares(row, part) for part in parts)
+
+
+def _compares(row: dict[str, Any], comparison: str) -> bool:
+    """Say whether a record meets one comparison; one with a missing value is false."""
+    match = re.fullmatch(r"`(\w+)` (>=|<|=|IN|is) (.*)", comparison, re.DOTALL)
+    assert match is not None
+    name, operator, value = match.groups()
+    cell = row[name]
+    if operator == "is":
+        return cell is None
+    if cell is None:
+        return False
+    if value.startswith("date'"):
+        when, bound = _instant(cell), _instant(value[5:-1])
+        return when >= bound if operator == ">=" else when < bound
+    values = json.loads(f"[{value[1:-1] if operator == 'IN' else value}]")
+    # A field with several values is found by each of them.
+    return any(v in values for v in (cell if isinstance(cell, list) else [cell]))
 
 
 def params(call_index: int) -> dict[str, list[str]]:

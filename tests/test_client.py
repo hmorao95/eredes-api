@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
+import numpy as np
 import pandas as pd
 import pytest
 import responses
@@ -22,6 +23,7 @@ from tests.conftest import (
     NATIONAL,
     PLACES,
     add,
+    add_counts,
     add_export,
     add_groups,
     add_meta,
@@ -31,6 +33,7 @@ from tests.conftest import (
     national_rows,
     params,
     path_of,
+    serve,
 )
 
 
@@ -88,6 +91,20 @@ def test_datasets_fills_missing_metadata(client):
     assert frame.loc[0, "dataset_id"] == "bare"
     assert frame.loc[0, "theme"] is None
     assert not frame.loc[0, "description"]
+
+
+@responses.activate
+def test_datasets_with_and_without_description(client):
+    """One dataset without a description does not stop the listing."""
+    bare = meta(PLACES)
+    bare["metas"]["default"]["description"] = None
+    add("catalog/datasets", {"total_count": 2, "results": [meta(NATIONAL), bare]})
+    frame = client.datasets()
+    assert frame["dataset_id"].tolist() == [NATIONAL, PLACES]
+    assert frame["description"].tolist() == [
+        "Made-up data for the tests.\nOne & two",
+        "",
+    ]
 
 
 @responses.activate
@@ -240,14 +257,68 @@ def test_query_filters(client):
     assert query.order_by == "`data`"
 
 
+@pytest.mark.parametrize(
+    "collect",
+    [
+        list,
+        tuple,
+        frozenset,
+        dict.fromkeys,
+        np.array,
+        pd.Series,
+        pd.Index,
+        pd.Categorical,
+        iter,
+        lambda values: pd.Series(values * 3).unique(),
+        lambda values: pd.Series(values * 3),
+    ],
+)
+@responses.activate
+def test_query_takes_any_collection_of_values(client, collect):
+    """Arrays, columns, indexes and iterators count as a list of values."""
+    serve(MUNICIPAL, municipal_rows())
+    frame = client.records(
+        MUNICIPAL, {"concelho": collect(["Lisboa", "Porto"]), "mes_int": collect([2])}
+    )
+    assert frame["concelho"].tolist() == ["Lisboa", "Porto"]
+    for condition in ('"Lisboa"', '"Porto"', "`concelho` IN ("):
+        assert condition in params(1)["where"][0]
+
+
+@responses.activate
+def test_query_takes_one_value_from_numpy(client):
+    """An array of one value, or without dimensions, is that value."""
+    add_meta(MUNICIPAL)
+    for value in (np.array(["Porto"]), np.array("Porto"), np.str_("Porto")):
+        query = client.query(MUNICIPAL, {"concelho": value})
+        assert query.where == ['`concelho` = "Porto"']
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA, pd.NaT])
+@responses.activate
+def test_missing_filter_value(client, missing):
+    """A missing value keeps the records without a value in the field."""
+    bare = {**municipal_rows()[0], "concelho": None, "mes_int": None}
+    serve(MUNICIPAL, [*municipal_rows(), bare])
+    query = client.query(MUNICIPAL, {"concelho": missing})
+    assert query.where == ["`concelho` is null"]
+    query = client.query(MUNICIPAL, {"concelho": [missing, "Porto"]})
+    assert query.where == ['(`concelho` = "Porto" OR `concelho` is null)']
+    alone = client.records(MUNICIPAL, {"concelho": missing})
+    assert alone["concelho"].isna().tolist() == [True]
+    assert len(client.records(MUNICIPAL, {"mes_int": missing})) == 1
+    assert len(client.records(MUNICIPAL, {"concelho": ["Porto", missing]})) == 3
+
+
 @responses.activate
 def test_query_rejects_bad_filters(client):
-    """Unknown fields and empty lists are refused with a clear message."""
+    """Unknown fields and empty selections are refused with a clear message."""
     add_meta(MUNICIPAL)
     with pytest.raises(ValueError, match="has no field 'nope'; its fields are data"):
         client.query(MUNICIPAL, {"nope": 1})
-    with pytest.raises(ValueError, match="has no values"):
-        client.query(MUNICIPAL, {"concelho": []})
+    for empty in ([], set(), np.array([]), pd.Series(dtype=object), iter([])):
+        with pytest.raises(ValueError, match="has no values"):
+            client.query(MUNICIPAL, {"concelho": empty})
 
 
 @pytest.mark.parametrize(
@@ -300,6 +371,106 @@ def test_query_bad_bound(client):
     add_meta(NATIONAL)
     with pytest.raises(ValueError, match="Cannot parse period"):
         client.query(NATIONAL, start="soon")
+
+
+_DAYS = [
+    "2026-02-01",
+    "20260201",
+    "2026/02/01",
+    "2026.02.01",
+    "2026-2-1",
+    "1 February 2026",
+    "Feb 1, 2026",
+    dt.date(2026, 2, 1),
+]
+
+
+@pytest.mark.parametrize("day", _DAYS)
+@responses.activate
+def test_end_day_is_kept_in_any_spelling(client, day):
+    """The day an end names is kept however it is written, so its month is too."""
+    serve(MUNICIPAL, municipal_rows())
+    assert len(client.records(MUNICIPAL, end=day)) == 4
+    same = client.records(MUNICIPAL, start=day, end=day)
+    assert same["mes_int"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("day", _DAYS)
+@responses.activate
+def test_end_day_keeps_its_quarter_hours(client, day):
+    """All 96 quarter-hours of the last day are kept however it is written."""
+    serve(NATIONAL, national_rows(3 * 96, start="2026-01-31T00:00:00"))
+    assert len(client.records(NATIONAL, end=day)) == 2 * 96
+    assert len(client.records(NATIONAL, start=day, end=day)) == 96
+
+
+@responses.activate
+def test_end_at_midnight_leaves_the_day_out(client):
+    """A datetime at midnight is the first instant left out, as the docs say."""
+    serve(MUNICIPAL, municipal_rows())
+    for end in (pd.Timestamp("2026-02-01"), "2026-02-01T00:00", "2026-02-01T00:00Z"):
+        assert client.records(MUNICIPAL, end=end)["mes_int"].tolist() == [1, 1]
+
+
+@responses.activate
+def test_day_first_date_that_is_clear(client):
+    """31/01/2026 has one reading: it is read, and the whole day is kept."""
+    serve(MUNICIPAL, municipal_rows())
+    assert client.records(MUNICIPAL, end="31/01/2026")["mes_int"].tolist() == [1, 1]
+    assert client.records(MUNICIPAL, start="31/01/2026")["mes_int"].tolist() == [2, 2]
+    assert client.records(MUNICIPAL, start="02/2026")["mes_int"].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("day", ["01/12/2026", "1-12-2026", "01.12.2026", "1/12/26"])
+@pytest.mark.parametrize("bound", ["start", "end"])
+@responses.activate
+def test_day_first_date_is_refused(client, bound, day):
+    """01/12/2026 has two readings: it is refused; nothing is asked of the portal."""
+    with pytest.raises(ValueError, match=f"Cannot parse period '{day}'"):
+        client.records(MUNICIPAL, **{bound: day})
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-02", "2026-01"),
+        ("2026", "2025"),
+        ("2026-02-02", "2026-02-01"),
+        ("2026-07", "2026-Q2"),
+        (dt.date(2026, 2, 2), dt.date(2026, 2, 1)),
+        ("2026-02-01T12:00", "2026-02-01T11:00"),
+        ("2026-02-01T12:00", "2026-02-01T12:00+01:00"),
+    ],
+)
+@pytest.mark.parametrize("name", ["out.csv", "out.parquet", "out.xlsx", "out.json"])
+@responses.activate
+def test_start_after_end_keeps_the_file(client, tmp_path, name, start, end):
+    """Exchanged dates are refused before any request, and no file is written."""
+    path = tmp_path / name
+    path.write_bytes(b"an earlier extract")
+    with pytest.raises(ValueError, match=r"start \(.*\) is after end \(.*\)"):
+        client.to_file(path, MUNICIPAL, start=start, end=end)
+    assert path.read_bytes() == b"an earlier extract"
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "months"),
+    [
+        ("2026-02", "2026", [2, 2]),
+        ("2026", "2026-01", [1, 1]),
+        ("2026-02-01", "2026-02-01", [2, 2]),
+        ("2026-02", "2026-Q1", [2, 2]),
+        ("2026-02-01T00:00+00:00", "2026-02-02T00:00", [2, 2]),
+        ("2027", None, []),
+    ],
+)
+@responses.activate
+def test_start_within_the_period_of_the_end(client, start, end, months):
+    """A start is compared with the end of the period that ``end`` names."""
+    serve(MUNICIPAL, municipal_rows())
+    assert client.records(MUNICIPAL, start=start, end=end)["mes_int"].tolist() == months
 
 
 @responses.activate
@@ -384,6 +555,23 @@ def test_records_guard(client):
     add_records(NATIONAL, national_rows(100), total=300)
     add_export(NATIONAL, national_rows(300))
     assert len(client.records(NATIONAL, max_records=None)) == 300
+
+
+@pytest.mark.parametrize(
+    ("matches", "guard", "refused"),
+    [(80, 50, True), (5, 0, True), (100, 99, True), (100, 100, False), (0, 0, False)],
+)
+@responses.activate
+def test_records_guard_below_a_page(client, matches, guard, refused):
+    """A guard below 100 holds too, although no export would be needed."""
+    serve(NATIONAL, national_rows(matches))
+    if refused:
+        with pytest.raises(ValueError, match=rf"{matches} records .*={guard}\."):
+            client.records(NATIONAL, max_records=guard)
+    else:
+        assert len(client.records(NATIONAL, max_records=guard)) == matches
+    # A limit replaces the guard.
+    assert len(client.records(NATIONAL, max_records=guard, limit=3)) == min(3, matches)
 
 
 @responses.activate
@@ -515,6 +703,7 @@ def test_update_csv_creates_then_updates(client, tmp_path):
     newer = national_rows(100, start="2026-01-02T01:45:00")
     newer[0]["total"] = -1.0  # a revised value
     add_records(NATIONAL, newer)
+    add_counts(NATIONAL, "datahora", rows[:103])
     assert client.update_csv(path, NATIONAL, lookback_days=1) == 100
     assert params(3)["where"] == ["`datahora` >= date'2026-01-02T01:45:00+00:00'"]
     updated = pd.read_csv(path, dtype=str)
@@ -533,6 +722,7 @@ def test_update_csv_monthly_with_filters(client, tmp_path):
     add_records(MUNICIPAL, municipal_rows())
     assert client.update_csv(path, MUNICIPAL, {"coddistrito": ["11", "13"]}) == 4
     add_records(MUNICIPAL, municipal_rows()[2:])
+    add_counts(MUNICIPAL, "data", municipal_rows()[:2])
     assert (
         client.update_csv(
             path, MUNICIPAL, {"coddistrito": ["11", "13"]}, lookback_days=0
@@ -593,6 +783,7 @@ def test_records_aggregate_without_group_by(client):
     assert params(1)["limit"] == ["1"]
     # No export and no max_records refusal.
     assert len(responses.calls) == 2
+    assert len(client.records(NATIONAL, select="count(*) as n", max_records=1)) == 1
 
 
 @responses.activate
@@ -661,6 +852,16 @@ def test_records_guard_counts_groups(client, guard):
     ):
         client.records(MUNICIPAL, **_BY_MONTH, max_records=guard)
     assert params(2)["limit"] == [str(guard + 1)]
+
+
+@responses.activate
+def test_records_guard_counts_few_groups(client):
+    """A guard below the number of groups of one page refuses them."""
+    add_meta(MUNICIPAL)
+    add_groups(MUNICIPAL, _groups(80))
+    with pytest.raises(ValueError, match=r"80 groups .* max_records=79"):
+        client.records(MUNICIPAL, **_BY_MONTH, max_records=79)
+    assert len(client.records(MUNICIPAL, **_BY_MONTH, max_records=80)) == 80
 
 
 @pytest.mark.parametrize("groups", [2, 150])

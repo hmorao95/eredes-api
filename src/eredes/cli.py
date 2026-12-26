@@ -31,7 +31,9 @@ Examples:
 
 from __future__ import annotations
 
+import inspect
 import io
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -74,7 +76,7 @@ def _filters(value: Any) -> dict[str, Any] | None:
         Field name to a value or a list of values, or ``None`` for no filter.
 
     Raises:
-        ValueError: If a text part has no ``=``.
+        ValueError: If a text part has no ``=``, or names a field a second time.
     """
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
@@ -87,6 +89,12 @@ def _filters(value: Any) -> dict[str, Any] | None:
         key, sep, values = part.partition("=")
         if not sep or not key.strip():
             msg = f"--filters must look like 'field=value1|value2;other=value', got {value!r}."
+            raise ValueError(msg)
+        if key.strip() in filters:
+            msg = (
+                f"--filters names {key.strip()} twice; write its values together: "
+                f"'{key.strip()}=value1|value2'."
+            )
             raise ValueError(msg)
         items = [v.strip() for v in values.split("|")]
         filters[key.strip()] = items[0] if len(items) == 1 else items
@@ -241,7 +249,8 @@ class EREDESCLI:
 
         Args:
             dataset: A dataset id or short name.
-            filters: ``"field=value1|value2;other=value"`` or a dict.
+            filters: ``"field=value1|value2;other=value"`` or a dict; each
+                field once.
             start: The first day, period or instant kept (``2024``,
                 ``2024-06``, ``2024-06-15``, ``2024-06-15T12:00``).
             end: The last day or period kept; a date and time is the first
@@ -404,8 +413,23 @@ def main(argv: list[str] | None = None) -> Any:
     Raises:
         SystemExit: With code 1 after printing a concise message for an expected
             error (portal failure, network failure, spent quota, unknown
-            dataset, invalid arguments, an output path that cannot be written).
-    """  # ruff: ignore[extraneous-docstring-exception] - raised by wrapkit's run
+            dataset, invalid arguments, an output path that cannot be written)
+            or for an option that the command does not have.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    # Fire reports an option it does not know only after the command has run: by
+    # then update-csv --filter (for --filters) would have written its file.
+    words = [a.replace("-", "_") for a in args]
+    methods = [f for name, f in vars(EREDESCLI).items() if name in words]
+    known = {n for f in (EREDESCLI, *methods) for n in inspect.signature(f).parameters}
+    # Fire reads -filter like --filter; a single letter it completes itself.
+    options = {
+        a.lstrip("-").split("=")[0] for a in args if re.match(r"--|-[A-Za-z]{2}", a)
+    }
+    unknown = {o for o in options if o.replace("-", "_") not in known | {"help"}}
+    if methods and unknown and "--" not in args:
+        msg = f"Error: this command has no option --{min(unknown)}."
+        raise SystemExit(msg)
     return run(
         EREDESCLI,
         name="eredes",
@@ -417,7 +441,7 @@ def main(argv: list[str] | None = None) -> Any:
             requests.RequestException,
             OSError,
         ),
-        argv=argv,
+        argv=args,
         bool_flags=_BOOL_FLAGS,
     )
 
