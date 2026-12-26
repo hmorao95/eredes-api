@@ -98,12 +98,17 @@ with EREDESClient() as client:
     )
 ```
 
-`filters` maps a field to a value or a list of values, compared exactly (case
-and accents count). `start` is the first day, period or instant kept and `end`
-the last day or period kept: `start="2026-Q1", end="2026-03"` keeps January to
-March. A date and time is exact (`end="2026-12-01T12:00"` is the first instant
-left out). Bounds without a time zone are read in UTC, as the portal stores
-the times.
+`filters` maps a field to a value or to any collection of values (a list, a
+set, a NumPy array, a pandas column), compared exactly (case and accents
+count). `None` or `NaN` keeps the records without a value in the field; an empty
+collection is an error.
+
+`start` is the first day, period or instant kept and `end` the last day or
+period kept: `start="2026-Q1", end="2026-03"` keeps January to March. A date and
+time is exact (`end="2026-12-01T12:00"` is the first instant left out). Bounds
+without a time zone are read in UTC, as the portal stores the times. Write a day
+as `2026-12-01`: a text that can be read in two ways, such as `01/12/2026`, and a
+`start` after the `end` are refused before any request.
 
 ### Short names
 
@@ -151,9 +156,9 @@ With `group_by` the portal does not say how many groups there are, so an
 answer of exactly 100 groups is followed by the export too, and `max_records`
 counts groups.
 A request matching more than `max_records` (250,000 by default) records stops
-with a `ValueError` before the export: narrow it, set `limit`, or pass
-`max_records=None`. The largest datasets (hourly consumption by postal code,
-substation load diagrams) hold millions of records.
+with a `ValueError` after the first request: narrow it, set `limit`, or pass
+`max_records=None`. `update_csv` has no such guard. The largest datasets (hourly
+consumption by postal code, substation load diagrams) hold millions of records.
 
 ## Files and updates
 
@@ -166,15 +171,40 @@ with EREDESClient() as client:
     client.update_csv("national.csv", "national-consumption")
 ```
 
+`to_file` replaces an existing file, and only once the new one is complete: a
+full disk or an interrupted run leaves the old file as it was. A file that is
+open in Excel, read-only or in a missing folder is refused before anything is
+fetched. This holds for `update_csv` too. A program that is killed while it
+writes may leave a folder named `.eredes-...` beside the file: delete it.
+
 `update_csv` fills a new file with every matching record. On later runs it
 reads the file, fetches the records from `lookback_days` (31 by default) before
 its last date, and replaces the stored ones from that date: new records are
 added and revised ones corrected (billed consumption is revised when bills are
-corrected). Pass the same filters each time.
+corrected). Pass the same filters each time. It keeps CSV files only, one for
+each dataset; use `to_file` for the other formats.
+
+- **New places and late records.** It then asks the portal how many earlier
+  records there are in each month, and fetches again the months in which the
+  file has too few. A municipality added to the filters, or by the portal, so
+  gets its whole history. More than 50,000 such records are announced in the
+  log before the download starts.
+- **New fields.** A field that the portal has added is filled in for every month
+  (every record is fetched once more). A field that it has renamed or removed
+  stops the update with a `ValueError`, which says how to go on.
+- **No match.** If no record matches since the look-back began although the file
+  holds some, `update_csv` raises a `ValueError` and leaves the file as it was:
+  most often a filter is misspelt. A dataset that is merely late is no error, and
+  neither is a filter that has no records yet (the file holds only the header
+  until they come).
+
+An update usually takes three or four requests, and one or two more for each run
+of months that it fetches again.
 
 `consumption-forecast` ends in forecasts that the portal later replaces with
 measurements, so `update_csv` fetches that dataset whole on every run, whatever
 `lookback_days` says. Stored records older than the portal's first one are kept.
+If no record matches, the file stays as it was and the log has a warning.
 
 ## Cache
 
@@ -218,8 +248,10 @@ eredes --log-level info --log-file eredes.log --cache-dir .eredes-cache info nat
 ```
 
 Values in `--filters` are separated by `|`, so they may contain commas
-(`nivel_de_tensao=Muito Alta, Alta e Média Tensões`). `--no-limit` lifts the
-`--max-records` guard. `python -m eredes` works too.
+(`nivel_de_tensao=Muito Alta, Alta e Média Tensões`). Name a field once: a second
+`concelho=...` is refused, and so is an option the command does not have, before
+anything is fetched or written. `--no-limit` lifts the `--max-records` guard.
+`python -m eredes` works too.
 
 ## Logging
 
@@ -237,8 +269,10 @@ All errors derive from `EREDESError`:
 - `QuotaExceededError` (an `EREDESHTTPError`): HTTP 429, the daily quota.
 - `BlockedError`: a web page instead of data (a block or maintenance).
 
-Bad arguments (an unknown field, an unreadable bound, too many records) raise
-`ValueError`; network failures raise `requests` exceptions.
+Bad arguments (an unknown field, a bound that is unreadable or can be read in two
+ways, a `start` after the `end`, too many records, an update that matches nothing)
+raise `ValueError`; a file that cannot be written raises `OSError`; network
+failures raise `requests` exceptions.
 
 ## Documentation
 
@@ -256,7 +290,7 @@ git clone https://github.com/hmorao95/eredes-api.git
 cd eredes-api
 uv sync
 uv run pytest                      # never calls the portal
-uv run pytest -m live --no-cov     # one smoke test against the portal
+uv run pytest -m live --no-cov     # two smoke tests against the portal
 ```
 
 The tests serve made-up answers in the portal's format; see `AGENTS.md` for

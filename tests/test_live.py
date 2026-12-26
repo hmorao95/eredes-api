@@ -1,12 +1,12 @@
-"""One optional smoke test against the live E-REDES portal.
+"""Two optional smoke tests against the live E-REDES portal.
 
-Deselected by default; run it with ``uv run pytest -m live --no-cov``. It
-sends four requests (two descriptions, two record pages), spaced one second
-apart by the client's throttle.
+Deselected by default; run them with ``uv run pytest -m live --no-cov``. They
+send eleven requests, spaced one second apart by the client's throttle.
 """
 
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
 from eredes import EREDESClient
@@ -30,3 +30,16 @@ def test_live_national_and_municipal():
     assert (day["total"] > 0).all()
     assert not lisbon.empty
     assert set(lisbon["concelho"]) == {"Lisboa"}
+
+
+@pytest.mark.live
+def test_live_update_completes_an_added_municipality(tmp_path, caplog):
+    """The portal counts records by month, so an added place gets its history."""
+    path = tmp_path / "file.csv"
+    with EREDESClient() as client:
+        for places in ("Porto", ["Lisboa", "Porto"]):
+            client.update_csv(path, "municipal-consumption", {"concelho": places})
+    first = pd.read_csv(path).groupby("concelho")["data"].min()
+    assert set(first.index) == {"Lisboa", "Porto"}
+    assert first["Lisboa"] == first["Porto"]
+    assert "were not counted" not in caplog.text

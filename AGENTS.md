@@ -22,6 +22,12 @@ Layout:
     on wrapkit's `BaseClient`, which owns the session (`close`, `with`), the
     User-Agent, the base URL, the timeout, the retries, the disk cache and
     the throttle.
+  - `periods.py`: `bound_span`, the reading of `start` and `end`: it refuses
+    text with two readings and returns the first instant of the period and the
+    first one after it.
+  - `files.py`: `check_target`, which refuses a file that cannot be written
+    before anything is fetched, and `write_file`, which replaces a file only
+    when the new one is complete.
   - `models.py`: frozen dataclasses `DatasetInfo` and `Field`, and
     `plain_text` (the portal's HTML descriptions to text).
   - `datasets.py`: `SHORTCUTS`, short names for 13 datasets, and `resolve`.
@@ -35,8 +41,8 @@ Layout:
     `py.typed` marks the package typed.
 - `tests/`: network-mocked pytest suite. `tests/conftest.py` builds every
   answer from **made-up** data in the portal's format (no recorded answers are
-  stored). `test_live.py` is the one optional live smoke test (marker `live`,
-  deselected by default).
+  stored). `test_live.py` holds the two optional live smoke tests (marker
+  `live`, deselected by default).
 - `docs/`: the Sphinx site (built in CI, published to GitHub Pages once the
   repository is public).
 - `examples/`: runnable examples (they call the live portal).
@@ -49,12 +55,20 @@ records and exports parameters and their limits, ODSQL quoting with `field`,
 and CLI logging, the CLI runner (`wrapkit.cli.run`) with `as_text`,
 `literal_keeping_codes` and `set_parse_fns`, the disk cache, retries, the
 throttle and the User-Agent, period bounds (`period_start`/`period_end`),
-polars conversion, `read_existing` and every file write
-(`wrapkit.io.write_frame`; write files only through it). Fix shared bugs
-there, release it to PyPI, then raise the bound here. These stay here: the
-portal's address and quota, the shortcuts, the choice between the records and
-exports endpoints, the `max_records` guard, filter and bound handling, and
-the CSV update.
+polars conversion, `read_existing` and the file formats
+(`wrapkit.io.write_frame`, called only by `write_file` in `files.py`: write
+files only through that). Fix shared bugs there, release it to PyPI, then
+raise the bound here. These stay here: the portal's address and quota, the
+shortcuts, the choice between the records and exports endpoints, the
+`max_records` guard, filter and bound handling, the CSV update, and the
+replacement of files.
+
+Before raising the wrapkit bound above 0.7, check two things. From 0.10 on,
+`write_frame` writes through a private temporary folder of its own, so on
+Windows only the writer may read the file it makes, wherever it is moved
+later; `test_written_file_has_the_rights_of_its_folder` shows it. From the same
+version on, CSV lines end in `\n` on Windows too, so every stored CSV changes
+once.
 
 ## Setup
 
@@ -100,8 +114,8 @@ uv lock --check
 ```
 
 `uv run pytest` also enforces test coverage >= 95% (`fail_under` in
-`[tool.coverage.report]`) and deselects the live test (`-m 'not live'` in
-`addopts`; run it with `uv run pytest -m live --no-cov`, four requests, a few
+`[tool.coverage.report]`) and deselects the live tests (`-m 'not live'` in
+`addopts`; run them with `uv run pytest -m live --no-cov`, eleven requests, some
 seconds). The docs build runs in its own workflow
 (`.github/workflows/docs.yml`). `docs/usage.md` mirrors the README from
 "Usage" to "Errors": keep them in step when a feature changes.
@@ -187,6 +201,16 @@ Checked live on 17 December 2026 with about 40 small requests.
   number of records. `records` spots such a select (`_AGGREGATE`) and asks for
   one row. `group_by` needs a field or function (`year(data)`); a constant
   (`"all"`, `1`) is a syntax error.
+- `update_csv` counts the stored months with `select=count(*) as records` and
+  ``group_by=year(`data`) as on_year, month(`data`) as on_month``. The form is
+  that of the Explore API documentation (functions and labels in `group_by`,
+  whole numbers in the answer, UTC) and has **not been sent to this portal yet**:
+  `test_live_update_completes_an_added_municipality` checks it. If the portal
+  refuses it, the update still works, logs a warning and leaves the history of a
+  new place out. The count is by month and not by date because a 15-minute
+  dataset would answer with a row for every record.
+- A comparison with `null` (`field = null`) is never true: missing values are
+  asked for with `field is null` (from the documentation).
 
 ### The datasets behind the shortcuts (fields, 17 December 2026)
 
@@ -232,7 +256,11 @@ Checked live on 17 December 2026 with about 40 small requests.
   `as_polars` so callers get `pd.DataFrame` or `pl.DataFrame`.
 - **Exceptions**: assign the message to a `msg` variable, then `raise` (ruff
   `EM`). Package errors derive from `EREDESError`; bad arguments (unknown
-  field, unreadable bound, too many records) are `ValueError`.
+  field, unreadable bound, too many records) are `ValueError`. Check arguments
+  before the first request, and never write a file after a mistake.
+- **Files**: a file that replaces the user's is made in a folder beside it
+  (`.eredes-...`) and moved into its place. Never use `tempfile` for it: its
+  folders are private on Windows, and so are the files made in them.
 - **HTTP**: every request goes through `EREDESClient._get`, which hands it to
   `BaseClient._send` with `cache=True`: cache lookup, retries, UTF-8 and the
   throttle. `_check` maps a web page or an error status to the package's
@@ -287,8 +315,9 @@ them. Write for those readers.
 
 - Never hit the network. HTTP is stubbed with `responses`. Register answers
   through `tests/conftest.py` (`add`, `add_meta`, `add_records`,
-  `add_export`); unregistered requests fail the test. `params(i)` and
-  `path_of(i)` decode what call `i` sent.
+  `add_export`, `add_counts`), or let `serve` stand in for the portal: it filters
+  and counts made-up records itself. Unregistered requests fail the test.
+  `params(i)` and `path_of(i)` decode what call `i` sent.
 - **Test data must be made up.** `conftest.py` builds three datasets modelled
   on the portal's (`meta`, `national_rows`, `municipal_rows`) with values
   from simple formulas. Never store or paste real E-REDES answers or values
