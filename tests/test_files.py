@@ -142,6 +142,17 @@ def test_read_only_file_is_refused_before_a_request(client, folder, method):
 
 @pytest.mark.parametrize("method", ["to_file", "update_csv"])
 @responses.activate
+def test_device_is_written_directly(client, folder, monkeypatch, method):
+    """A device, such as /dev/stdout, takes the records and is not replaced."""
+    monkeypatch.chdir(folder)
+    serve(NATIONAL, national_rows(3))
+    assert getattr(client, method)(os.devnull, NATIONAL) == 3
+    assert not Path(os.devnull).is_file()
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("method", ["to_file", "update_csv"])
+@responses.activate
 def test_missing_folder_is_refused_before_a_request(client, tmp_path, method):
     """A folder that does not exist is an error, before anything is fetched."""
     with pytest.raises(OSError, match="non-existent directory"):
