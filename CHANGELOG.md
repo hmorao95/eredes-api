@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `datasets()` and `eredes datasets` no longer stop with a `TypeError` when one
   listed dataset has no description and another has one (with pandas 3): the
   missing description is an empty text.
+- A filter given as a NumPy array, a pandas column, index or `unique()` result, a
+  set of another type, dict keys or a generator counts as a list of values. It was
+  sent as one text (`"['Lisboa' 'Porto']"`), which matches nothing: `records`
+  returned no rows, and `update_csv` removed the last 31 days from the file at
+  every run. **A CSV updated with such a filter** ends earlier than the portal's
+  data; one `update_csv` with this version completes it. A file written by
+  `to_file` holds only the header: fetch it again.
+- A filter value of `None`, `NaN` or `pd.NA` keeps the records without a value in
+  the field (`is null`). It matched nothing. A file made with one has no record in
+  which that field is blank: fetch it again.
 
 ## [0.1.0] - 2026-12-17
 

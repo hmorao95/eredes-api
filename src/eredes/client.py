@@ -14,7 +14,17 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Unpack, overload, override
+from itertools import starmap
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Unpack,
+    cast,
+    overload,
+    override,
+)
 
 import pandas as pd
 from wrapkit import opendatasoft as ods
@@ -37,7 +47,7 @@ from eredes.exceptions import (
 from eredes.models import DatasetInfo, plain_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     import polars as pl
@@ -186,31 +196,67 @@ def _plain(stamp: pd.Timestamp) -> dt.date:
     return stamp
 
 
-def _condition(name: str, kind: str, values: object) -> str:
+def _selection(
+    info: DatasetInfo, filters: Mapping[str, object] | None
+) -> dict[str, list[object]]:
+    """Read ``filters`` into one list of values per field.
+
+    Any collection counts as a list: a tuple, a set, an iterator, an array or
+    a pandas column. Reading the result again changes nothing.
+
+    Args:
+        info: The dataset's description.
+        filters: Field name to one value or a collection of them, or ``None``.
+
+    Returns:
+        Field name to its values, a missing one (``None``, ``NaN``) as
+        ``None``. Values of a text field become text, so the code ``1``
+        matches ``"1"`` and not the number.
+
+    Raises:
+        ValueError: If the dataset lacks a field, or a collection is empty.
+    """
+    selection: dict[str, list[object]] = {}
+    for name, values in (filters or {}).items():
+        text = info.field(name).type == "text"
+        items: list[Any] = (
+            list(cast("Iterable[object]", values))
+            if pd.api.types.is_list_like(values)
+            else [values]
+        )
+        if not items:
+            msg = f"The filter on {name!r} has no values."
+            raise ValueError(msg)
+        missing = [pd.api.types.is_scalar(v) and pd.isna(v) for v in items]
+        selection[name] = [
+            None if gone else str(v) if text else v
+            for v, gone in zip(items, missing, strict=True)
+        ]
+    return selection
+
+
+def _condition(name: str, values: list[object]) -> str:
     r"""Return the ``where`` condition that keeps some values of a field.
 
     Args:
         name: The field's name.
-        kind: The field's type; values of a text field are sent as text, so
-            the code ``1`` matches ``"1"`` and not the number.
-        values: One value, or a list or tuple of them.
+        values: The values, from :func:`_selection`; ``None`` keeps the
+            records without a value (``= null`` would match none).
 
     Returns:
-        ``\`field\` = value``, or ``\`field\` IN (value, ...)``.
-
-    Raises:
-        ValueError: If the list is empty.
+        ``\`field\` = value``, ``\`field\` IN (value, ...)`` or
+        ``\`field\` is null``, or two of them joined by OR, in parentheses.
     """
-    items = list(values) if isinstance(values, (list, tuple, set)) else [values]
-    if not items:
-        msg = f"The filter on {name!r} has no values."
-        raise ValueError(msg)
-    if kind == "text":
-        items = [v if v is None else str(v) for v in items]
-    literals = [ods.literal(v) for v in items]
+    # Each value once: a whole column may be given.
+    literals = list(dict.fromkeys(ods.literal(v) for v in values if v is not None))
+    parts = []
     if len(literals) == 1:
-        return f"{ods.field(name)} = {literals[0]}"
-    return f"{ods.field(name)} IN ({', '.join(literals)})"
+        parts.append(f"{ods.field(name)} = {literals[0]}")
+    elif literals:
+        parts.append(f"{ods.field(name)} IN ({', '.join(literals)})")
+    if any(v is None for v in values):
+        parts.append(f"{ods.field(name)} is null")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
 
 
 class EREDESClient(BaseClient):
@@ -445,10 +491,7 @@ class EREDESClient(BaseClient):
                 given for a dataset without a date field.
         """
         info = self.dataset(dataset)
-        clauses = [
-            _condition(name, info.field(name).type, values)
-            for name, values in (filters or {}).items()
-        ]
+        clauses = list(starmap(_condition, _selection(info, filters).items()))
         time_field = info.time_field
         if start is not None or end is not None:
             if time_field is None:
@@ -533,9 +576,10 @@ class EREDESClient(BaseClient):
             dataset: A dataset id or short name.
             filters: Field name to the value, or list of values, to keep:
                 ``{"concelho": ["Lisboa", "Porto"], "nivel_de_tensao":
-                "Baixa Tensão"}``. Values are compared exactly (case and
-                accents count); see the values with ``group_by`` or a small
-                ``limit``.
+                "Baixa Tensão"}``. An array or a pandas column counts as a
+                list, and ``None`` keeps the records without a value. Values
+                are compared exactly (case and accents count); see the values
+                with ``group_by`` or a small ``limit``.
             start: The first day, period or instant kept, on the dataset's
                 date field: ``2024``, ``2024-Q2``, ``2024-06``,
                 ``2024-06-15``, ``2024-06-15T12:00``, or a ``date`` or

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
+import numpy as np
 import pandas as pd
 import pytest
 import responses
@@ -31,6 +32,7 @@ from tests.conftest import (
     national_rows,
     params,
     path_of,
+    serve,
 )
 
 
@@ -254,14 +256,68 @@ def test_query_filters(client):
     assert query.order_by == "`data`"
 
 
+@pytest.mark.parametrize(
+    "collect",
+    [
+        list,
+        tuple,
+        frozenset,
+        dict.fromkeys,
+        np.array,
+        pd.Series,
+        pd.Index,
+        pd.Categorical,
+        iter,
+        lambda values: pd.Series(values * 3).unique(),
+        lambda values: pd.Series(values * 3),
+    ],
+)
+@responses.activate
+def test_query_takes_any_collection_of_values(client, collect):
+    """Arrays, columns, indexes and iterators count as a list of values."""
+    serve(MUNICIPAL, municipal_rows())
+    frame = client.records(
+        MUNICIPAL, {"concelho": collect(["Lisboa", "Porto"]), "mes_int": collect([2])}
+    )
+    assert frame["concelho"].tolist() == ["Lisboa", "Porto"]
+    for condition in ('"Lisboa"', '"Porto"', "`concelho` IN ("):
+        assert condition in params(1)["where"][0]
+
+
+@responses.activate
+def test_query_takes_one_value_from_numpy(client):
+    """An array of one value, or without dimensions, is that value."""
+    add_meta(MUNICIPAL)
+    for value in (np.array(["Porto"]), np.array("Porto"), np.str_("Porto")):
+        query = client.query(MUNICIPAL, {"concelho": value})
+        assert query.where == ['`concelho` = "Porto"']
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA, pd.NaT])
+@responses.activate
+def test_missing_filter_value(client, missing):
+    """A missing value keeps the records without a value in the field."""
+    bare = {**municipal_rows()[0], "concelho": None, "mes_int": None}
+    serve(MUNICIPAL, [*municipal_rows(), bare])
+    query = client.query(MUNICIPAL, {"concelho": missing})
+    assert query.where == ["`concelho` is null"]
+    query = client.query(MUNICIPAL, {"concelho": [missing, "Porto"]})
+    assert query.where == ['(`concelho` = "Porto" OR `concelho` is null)']
+    alone = client.records(MUNICIPAL, {"concelho": missing})
+    assert alone["concelho"].isna().tolist() == [True]
+    assert len(client.records(MUNICIPAL, {"mes_int": missing})) == 1
+    assert len(client.records(MUNICIPAL, {"concelho": ["Porto", missing]})) == 3
+
+
 @responses.activate
 def test_query_rejects_bad_filters(client):
-    """Unknown fields and empty lists are refused with a clear message."""
+    """Unknown fields and empty selections are refused with a clear message."""
     add_meta(MUNICIPAL)
     with pytest.raises(ValueError, match="has no field 'nope'; its fields are data"):
         client.query(MUNICIPAL, {"nope": 1})
-    with pytest.raises(ValueError, match="has no values"):
-        client.query(MUNICIPAL, {"concelho": []})
+    for empty in ([], set(), np.array([]), pd.Series(dtype=object), iter([])):
+        with pytest.raises(ValueError, match="has no values"):
+            client.query(MUNICIPAL, {"concelho": empty})
 
 
 @pytest.mark.parametrize(
