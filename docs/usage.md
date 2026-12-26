@@ -113,8 +113,10 @@ with EREDESClient() as client:
 `to_file` replaces an existing file, and only once the new one is complete: a
 full disk or an interrupted run leaves the old file as it was. A file that is
 open in Excel, read-only or in a missing folder is refused before anything is
-fetched. This holds for `update_csv` too. A program that is killed while it
-writes may leave a folder named `.eredes-...` beside the file: delete it.
+fetched. This holds for `update_csv` too. The new file is made in a folder named
+`.eredes-...` beside the old one, so the folder must take new entries; a program
+that is killed while it writes may leave it behind: delete it. A device such as
+`/dev/stdout` is written directly.
 
 `update_csv` fills a new file with every matching record. On later runs it
 reads the file, fetches the records from `lookback_days` (31 by default) before
@@ -131,13 +133,14 @@ each dataset; use `to_file` for the other formats.
 - **New fields.** A field that the portal has added is filled in for every month
   (every record is fetched once more). A field that it has renamed or removed
   stops the update with a `ValueError`, which says how to go on.
-- **No match.** If no record matches since the look-back began although the file
-  holds some, `update_csv` raises a `ValueError` and leaves the file as it was:
-  most often a filter is misspelt. A dataset that is merely late is no error, and
-  neither is a filter that has no records yet (the file holds only the header
-  until they come).
+- **No match.** If no record matches at all although the file holds some,
+  `update_csv` raises a `ValueError` and leaves the file as it was: most often a
+  filter is misspelt. If the portal has withdrawn only the last records, the file
+  stays as it was too, with a warning in the log and no error. A dataset that is
+  merely late is no error, and neither is a filter that has no records yet (the
+  file holds only the header until they come).
 
-An update usually takes three or four requests, and one or two more for each run
+An update usually takes three to five requests, and one or two more for each run
 of months that it fetches again.
 
 `consumption-forecast` ends in forecasts that the portal later replaces with

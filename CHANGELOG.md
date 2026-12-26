@@ -52,40 +52,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `start` and `end` given as text are refused when they can be read in two ways:
   `01/12/2026` was read as 12 January without a warning, while `13/12/2026` was
   read as 13 December. They raise `ValueError` before any request. Spellings with
-  one reading still work: `13/12/2026`, `12/2026`, `1 December 2026`. **A file made
-  with a day written before its month** may cover other dates than meant: fetch it
-  again if both numbers are 12 or less.
+  one reading still work: `13/12/2026`, `12/2026`, `1 December 2026`. A year of two
+  digits, a weekday and the word `now` are refused too. **A file made with a day
+  written before its month** may cover other dates than meant: fetch it again if
+  both numbers are 12 or less.
 - A `start` after the `end` raises `ValueError` before any request. The portal
   answered with no records, and `to_file` wrote them over an existing file of the
   same name, with exit code 0 on the command line. `start` is compared with the
   end of the period that `end` names, so `start="2026-03", end="2026"` is valid.
   **A file written with exchanged dates holds only the header**: fetch it again.
 - `max_records` below 100 works. The number of matches was compared with it only
-  before an export, so up to 100 records came back whatever it said. It counts
-  groups in the same way.
+  before an export, so up to 100 records came back whatever it said: a call with
+  `max_records=50` that matches 80 records returned them and now raises
+  `ValueError`, as larger guards always did. Use `limit=50` to get the first 50.
+  It counts groups in the same way.
 - `update_csv` gives a place or code that is new to a file its whole history. A
   municipality added to the filters, or added by the portal with its past months,
   got only the last 31 days, without a message, and later runs never filled the
   gap. Each update now counts the portal's earlier records by month, one more
-  small request, and fetches again the months in which the file has fewer, never
-  the whole file for a few late records. More than 50,000 such records are
-  announced in the log before the download starts. **A file with such a gap is
-  completed by its next `update_csv`**, if run with the same filters; nothing need
-  be deleted. To recognise one, compare the first date of each place. Records that
-  the portal publishes more than 31 days after their date are picked up in the same
-  way.
+  small request (two for a file of 100 months or more), and fetches again the
+  months in which the file has fewer, never the whole file for a few late records.
+  If the count fails, the update is stored all the same, with a warning. More than
+  50,000 such records are announced in the log before the download starts. **A
+  file with such a gap is completed by its next `update_csv`**, if run with the
+  same filters; nothing need be deleted. To recognise one, compare the first date
+  of each place. Records that the portal publishes more than 31 days after their
+  date are picked up in the same way.
 - `update_csv` warns when the portal has replaced a name by another in all its
   records: the file keeps the old name before the look-back. **Delete such a file**
   (one place ends where another begins, 31 days before an update) and run again to
   have the new name throughout.
 - `update_csv` stops with a `ValueError`, and leaves the file as it was, when no
-  record matches from the look-back on although the file holds some. It removed
-  them, and 31 days more at every further run, so a scheduled job with a spelling
-  mistake in a filter (`concelho=lisboa`) ate the file away. **Such a file** ends
-  earlier than the portal's data; the next `update_csv` with the right filters
-  restores what the portal still has. A dataset that is late, and a query for which
-  the portal has no records yet, are not errors. For `consumption-forecast` the
-  file stays as it was too, and the log has a warning.
+  record matches although the file holds some. It removed the last 31 days, and 31
+  days more at every further run, so a scheduled job with a spelling mistake in a
+  filter (`concelho=lisboa`) ate the file away. **Such a file** ends earlier than
+  the portal's data; the next `update_csv` with the right filters restores what the
+  portal still has. A dataset that is late, and a query for which the portal has no
+  records yet, are not errors. The file stays as it was, with a warning in the log
+  and no error, when the portal has withdrawn only the last records (earlier ones
+  still match), and for `consumption-forecast`.
 - `update_csv` refuses a file whose columns are not the dataset's fields. Another
   dataset dated by a field of the same name (`datahora`, for example) was merged
   into it, and the recent rows of the first were removed. **Such a file has the
@@ -104,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cut in this way** ends in the middle of a line, or earlier than the portal's data;
   an Excel or Parquet file does not open: fetch it again. A file that is read-only,
   open in Excel or in a missing folder is now refused before anything is fetched.
+  The new file is made in a folder beside the old one, so a folder in which files
+  may be changed but not added no longer works.
 - The command line refuses an option that the command does not have
   (`--filter` for `--filters`) before anything is fetched or written. The mistake
   was reported only at the end, after the file had been replaced by one made

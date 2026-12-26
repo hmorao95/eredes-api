@@ -203,14 +203,18 @@ Checked live on 17 December 2026 with about 40 small requests.
   (`"all"`, `1`) is a syntax error.
 - `update_csv` counts the stored months with `select=count(*) as records` and
   ``group_by=year(`data`) as on_year, month(`data`) as on_month``. The form is
-  that of the Explore API documentation (functions and labels in `group_by`,
-  whole numbers in the answer, UTC) and has **not been sent to this portal yet**:
-  `test_live_update_completes_an_added_municipality` checks it. If the portal
-  refuses it, the update still works, logs a warning and leaves the history of a
-  new place out. The count is by month and not by date because a 15-minute
-  dataset would answer with a row for every record.
+  that of the Explore API documentation (functions and labels in `group_by`).
+  Checked live on 26 December 2026, on a `datetime` and on a `date` field: the
+  numbers are whole, the months are those of UTC, the groups are not in the order
+  of their dates, and they add up to the number of records that the same `where`
+  gives without `group_by`. If the portal refuses the count, sends it in another
+  form or does not answer, the update still works, logs a warning and leaves the
+  history of a new place out. The count is by month and not by date because a
+  15-minute dataset would answer with a row for every record.
 - A comparison with `null` (`field = null`) is never true: missing values are
-  asked for with `field is null` (from the documentation).
+  asked for with `field is null`. Checked live the same day, alone and in
+  `(field IN ("a", "b") OR field is null)`; with `group_by` they form one group,
+  sent as `null`.
 
 ### The datasets behind the shortcuts (fields, 17 December 2026)
 
