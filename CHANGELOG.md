@@ -60,6 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_records` below 100 works. The number of matches was compared with it only
   before an export, so up to 100 records came back whatever it said. It counts
   groups in the same way.
+- `to_file` and `update_csv` replace a file only when the new one is complete. A
+  full disk or an interrupted run left half a file and lost the old one. **A CSV
+  cut in this way** ends in the middle of a line, or earlier than the portal's data;
+  an Excel or Parquet file does not open: fetch it again. A file that is read-only,
+  open in Excel or in a missing folder is now refused before anything is fetched.
 
 ## [0.1.0] - 2026-12-17
 

@@ -31,7 +31,6 @@ from wrapkit.client import BaseClient
 from wrapkit.frames import as_polars as to_polars
 from wrapkit.http import RateLimit, RetryPolicy
 from wrapkit.incremental import read_existing
-from wrapkit.io import write_frame
 from wrapkit.log import package_logger
 
 from eredes.datasets import FORECASTS, resolve
@@ -42,6 +41,7 @@ from eredes.exceptions import (
     EREDESHTTPError,
     QuotaExceededError,
 )
+from eredes.files import check_target, write_file
 from eredes.models import DatasetInfo, _utc, plain_text
 from eredes.periods import bound_span
 
@@ -707,7 +707,8 @@ class EREDESClient(BaseClient):
         there without their offset.
 
         Args:
-            output: The file to write; its folder must exist.
+            output: The file to write; its folder must exist. An earlier file
+                of that name stays as it was until the new one is complete.
             dataset: A dataset id or short name.
             filters: See :meth:`records`.
             **options: Any other keyword option of :meth:`records` (not
@@ -716,8 +717,9 @@ class EREDESClient(BaseClient):
         Returns:
             The number of records written.
         """
+        check_target(output)
         frame = self.records(dataset, filters, **options, as_polars=False)
-        write_frame(frame, output)
+        write_file(frame, output)
         return len(frame)
 
     def update_csv(
@@ -757,6 +759,7 @@ class EREDESClient(BaseClient):
                 is negative, or the file lacks the date field's column.
         """
         days = _whole_number(lookback_days, "lookback_days")
+        check_target(path)
         info = self.dataset(dataset)
         time_field = info.time_field
         if time_field is None:
@@ -768,7 +771,7 @@ class EREDESClient(BaseClient):
         stored = read_existing(path, empty, values, text_cols=text)
         if stored.empty:
             fresh = self._fetch_all(info.dataset_id, filters, None)
-            write_frame(fresh, path)
+            write_file(fresh, path)
             return len(fresh)
         if time_field.name not in stored.columns:
             msg = f"{path} has no {time_field.name!r} column: is it {info.dataset_id}?"
@@ -788,7 +791,7 @@ class EREDESClient(BaseClient):
             fresh = self._fetch_all(info.dataset_id, filters, cutoff)
         kept = stored.loc[(when < cutoff).to_numpy()]
         merged = pd.concat([kept, fresh], ignore_index=True) if len(kept) else fresh
-        write_frame(merged.reset_index(drop=True), path)
+        write_file(merged.reset_index(drop=True), path)
         return len(fresh)
 
     def _fetch_all(
