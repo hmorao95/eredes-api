@@ -155,16 +155,19 @@ def test_folder_that_takes_no_new_entries(client, folder, monkeypatch):
     path = folder / "out.csv"
     path.write_bytes(b"an earlier extract")
     serve(NATIONAL, national_rows(3))
-    tried = []
+    mkdir, tried = Path.mkdir, []
 
-    def refused(name, *args, **options):
-        tried.append(name)
+    def refused(new, *args, **options):
+        # The request counter keeps its files elsewhere and may make its folder.
+        if new.parent != folder:
+            return mkdir(new, *args, **options)
+        tried.append(new.name)
         msg = "Access is denied"
-        raise PermissionError(13, msg, str(name))
+        raise PermissionError(13, msg, str(new))
 
     monkeypatch.setattr(Path, "mkdir", refused)
     with pytest.raises(PermissionError, match="Access is denied"):
         client.to_file(path, NATIONAL)
-    assert len(tried) == 1
+    assert [name[:8] for name in tried] == [".eredes-"]
     assert path.read_bytes() == b"an earlier extract"
     assert list(folder.iterdir()) == [path]
