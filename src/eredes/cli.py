@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -418,12 +419,16 @@ def main(argv: list[str] | None = None) -> Any:
     args = list(sys.argv[1:] if argv is None else argv)
     # Fire reports an option it does not know only after the command has run: by
     # then update-csv --filter (for --filters) would have written its file.
-    words = [a.split("=")[0].replace("-", "_") for a in args]
+    words = [a.replace("-", "_") for a in args]
     methods = [f for name, f in vars(EREDESCLI).items() if name in words]
     known = {n for f in (EREDESCLI, *methods) for n in inspect.signature(f).parameters}
-    unknown = {w[2:] for w in words if w[:2] == "__"} - known - {"help"}
+    # Fire reads -filter like --filter; a single letter it completes itself.
+    options = {
+        a.lstrip("-").split("=")[0] for a in args if re.match(r"--|-[A-Za-z]{2}", a)
+    }
+    unknown = {o for o in options if o.replace("-", "_") not in known | {"help"}}
     if methods and unknown and "--" not in args:
-        msg = f"Error: this command has no option --{min(unknown).replace('_', '-')}."
+        msg = f"Error: this command has no option --{min(unknown)}."
         raise SystemExit(msg)
     return run(
         EREDESCLI,

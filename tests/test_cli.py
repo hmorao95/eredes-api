@@ -199,6 +199,10 @@ def _refused(command: list[str], path: Path, capsys: pytest.CaptureFixture[str])
             "Error: this command has no option --filter.",
         ),
         (
+            ["to-file", "PATH", MUNICIPAL, "-filter", "concelho=Faro"],
+            "Error: this command has no option --filter.",
+        ),
+        (
             ["update_csv", "PATH", MUNICIPAL, "--look-back=30"],
             "Error: this command has no option --look-back.",
         ),
@@ -227,6 +231,15 @@ def test_mistakes_keep_the_file(tmp_path, capsys, command, message):
 def test_known_options_pass(capsys, argv):
     """The options of every command are taken before and after it, in any spelling."""
     assert main(argv).startswith("name,dataset_id,description")
+
+
+@responses.activate
+def test_file_name_is_not_an_option(tmp_path, monkeypatch, capsys):
+    """A file whose name begins with underscores is written."""
+    monkeypatch.chdir(tmp_path)
+    serve(MUNICIPAL, municipal_rows())
+    assert main(["to-file", "__out.csv", MUNICIPAL, "-e", "2026"]).startswith("Wrote 4")
+    assert (tmp_path / "__out.csv").exists()
 
 
 @responses.activate
