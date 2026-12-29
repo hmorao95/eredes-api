@@ -48,7 +48,7 @@ Layout:
 - `examples/`: runnable examples (they call the live portal).
 
 Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
-from PyPI (`wrapkit>=0.7,<0.8` in `pyproject.toml`): the client base class
+from PyPI (`wrapkit>=0.11,<0.12` in `pyproject.toml`): the client base class
 (`wrapkit.client.BaseClient`), `wrapkit.opendatasoft` (endpoint URLs, the
 records and exports parameters and their limits, ODSQL quoting with `field`,
 `literal` and `date_range`, paging, the answer parsers), the package logger
@@ -63,12 +63,12 @@ shortcuts, the choice between the records and exports endpoints, the
 `max_records` guard, filter and bound handling, the CSV update, and the
 replacement of files.
 
-Before raising the wrapkit bound above 0.7, check two things. From 0.10 on,
-`write_frame` writes through a private temporary folder of its own, so on
-Windows only the writer may read the file it makes, wherever it is moved
-later; `test_written_file_has_the_rights_of_its_folder` shows it. From the same
-version on, CSV lines end in `\n` on Windows too, so every stored CSV changes
-once.
+Since 0.10, `write_frame` writes through a private temporary folder of its own,
+so on Windows only the writer may read the file it makes, wherever it is moved
+later (`test_written_file_has_the_rights_of_its_folder` shows it), and CSV lines
+end in `\n` on Windows too. `write_frame` replaces its target, so it cannot
+write to a device or a pipe such as `/dev/stdout`: `files._write_device` makes
+the CSV in a temporary folder and sends its bytes on.
 
 ## Setup
 

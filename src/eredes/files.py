@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,23 @@ def _is_device(path: Path) -> bool:
     return path.exists() and not path.is_file() and not path.is_dir()
 
 
+def _write_device(frame: pd.DataFrame, device: Path) -> None:
+    """Send a frame, as CSV, to a device or a pipe.
+
+    :func:`wrapkit.io.write_frame` replaces its target, which a device cannot
+    be, so the CSV is made in a temporary folder and its bytes are sent on.
+
+    Args:
+        frame: The data.
+        device: The device or pipe, such as ``/dev/stdout``.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        draft = write_frame(frame, Path(folder) / "records.csv")
+        data = draft.read_bytes()
+    with device.open("wb") as stream:
+        stream.write(data)
+
+
 def write_file(frame: pd.DataFrame, path: str | Path) -> None:
     """Write a frame to a new file, then move it over ``path``.
 
@@ -71,7 +89,7 @@ def write_file(frame: pd.DataFrame, path: str | Path) -> None:
     """
     target = check_target(path)
     if _is_device(target):
-        write_frame(frame, target)
+        _write_device(frame, target)
         return
     folder = target.with_name(f".eredes-{secrets.token_hex(8)}")
     folder.mkdir(mode=0o777 if os.name == "nt" else 0o700)
