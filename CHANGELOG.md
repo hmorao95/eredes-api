@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Changed
 
 - Require wrapkit 0.11 (`wrapkit>=0.11,<0.12`), up from 0.7. Responses and
@@ -148,5 +150,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `eredes` command line (`datasets`, `shortcuts`, `info`, `fields`,
   `data`, `to-file`, `update-csv`).
 
-[Unreleased]: https://github.com/hmorao95/eredes-api/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hmorao95/eredes-api/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hmorao95/eredes-api/releases/tag/v0.2.0
 [0.1.0]: https://github.com/hmorao95/eredes-api/releases/tag/v0.1.0

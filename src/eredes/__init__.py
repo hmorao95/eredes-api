@@ -22,7 +22,7 @@ from eredes.exceptions import (
 from eredes.models import DatasetInfo, Field
 
 # Keep in sync with [project.version] in pyproject.toml and CITATION.cff.
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # __all__ defines the supported API and what `from eredes import *` exposes.
 __all__ = [
