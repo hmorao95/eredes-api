@@ -303,7 +303,7 @@ the quality gate and the conventions.
 
 If you use this package, please cite it (see CITATION.cff):
 
-> Morão, H. (2026). *eredes-api* (version 0.1.0). https://github.com/hmorao95/eredes-api
+> Morão, H. (2026). *eredes-api* (version 0.2.0). https://github.com/hmorao95/eredes-api
 
 Please also credit the data source, E-REDES.
 
