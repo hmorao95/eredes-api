@@ -277,7 +277,7 @@ class EREDESClient(BaseClient):
     default_base_url: ClassVar[str] = ods.api_root(PORTAL)
     # Exports of a few hundred thousand records take a while to arrive.
     default_timeout: ClassVar[float] = 120.0
-    rate_limit: ClassVar[RateLimit | None] = RATE_LIMIT
+    rate_limit: RateLimit | None = RATE_LIMIT
     # 429 means the daily quota is spent until midnight UTC: no retry helps.
     retry_policy: ClassVar[RetryPolicy] = RetryPolicy(
         statuses=frozenset({500, 502, 503, 504}),

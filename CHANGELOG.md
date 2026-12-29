@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Require wrapkit 0.11 (`wrapkit>=0.11,<0.12`), up from 0.7. Responses and
+  records are unchanged. The wrapper now takes part in the shared
+  reproducibility tools: a build can be recorded with `WRAPKIT_SNAPSHOT=record`
+  and replayed offline, and `wrapkit.provenance` records the requests behind a
+  file. Files are written through wrapkit's byte-stable writer, so on Windows a
+  stored CSV now ends its lines with `\n` and changes once the next time it is
+  written.
 ### Fixed
 
 - `records` returns one row for an aggregate without `group_by` (such as
